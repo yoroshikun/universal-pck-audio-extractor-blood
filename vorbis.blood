@@ -43,12 +43,14 @@ priv struct Decoder {
     packet: u64
     /// The dsp state and the block are set up.
     ready: bool
+    /// Packets of audio so far.
+    count: u64
 }
 
 priv fn open_decoder() -> Decoder needs { Vorbis, CMemory } fails { AudioError } {
     let d = Decoder {
         vi: Vec.filled(16, 0), vc: Vec.filled(16, 0), vd: Vec.filled(32, 0), vb: Vec.filled(48, 0),
-        op: Vec.filled(8, 0), pcm: Vec.filled(1, 0), packet: CMemory.malloc(MAX_PACKET + 16), ready: false,
+        op: Vec.filled(8, 0), pcm: Vec.filled(1, 0), packet: CMemory.malloc(MAX_PACKET + 16), ready: false, count: 0,
     }
     if d.packet == 0 { fail .Codec }
     d.op[0] = d.packet
@@ -67,16 +69,25 @@ priv fn close_decoder(mut d: Decoder) needs { Vorbis, CMemory } {
     CMemory.free(d.packet)
 }
 
-priv fn set_packet(mut d: Decoder, b: [u8]) needs { CMemory } fails { AudioError } {
+/// Fills in the ogg_packet. `first` is for the first header. Its sizes and flags are C `long`s, which
+/// have 32 bits on Windows and 64 elsewhere.
+priv fn set_packet(mut d: Decoder, b: [u8], first: bool) needs { CMemory } fails { AudioError } {
     if b.len() == 0 || b.len() > MAX_PACKET + 16 { fail .Malformed }
     let _ = CMemory.fill(d.packet, b, b.len())
-    d.op[1] = b.len()
+    let flag: u64 = if first { 1 } else { 0 }
+    if std.os.target() is .Windows {
+        d.op[1] = b.len() | (flag << 32)
+        d.op[4] = d.count
+    } else {
+        d.op[1] = b.len()
+        d.op[2] = flag
+        d.op[5] = d.count
+    }
 }
 
 priv fn header(mut d: Decoder, b: [u8]) needs { Vorbis, CMemory } fails { AudioError } {
-    set_packet(mut d, b)?
-    // b_o_s: libvorbis wants it on the first header and ignores it on the others.
-    d.op[2] = 1
+    // libvorbis wants the flag on the first header and ignores it on the others.
+    set_packet(mut d, b, true)?
     if Vorbis.header_in(mut d.vi, mut d.vc, mut d.op) != 0 { fail .Malformed }
 }
 
@@ -168,7 +179,6 @@ priv fn start(mut d: Decoder, b: [u8], h: Header, l: Layout, mut modes: Modes) n
         header(mut d, COMMENT_HEADER)?
         header(mut d, setup)?
     }
-    d.op[2] = 0
     // vorbis_info.channels, an int after another int.
     if (d.vi[0] >> 32) != h.channels { fail .Malformed }
     if Vorbis.synthesis_init(mut d.vd, mut d.vi) != 0 { fail .Codec }
@@ -240,15 +250,15 @@ priv fn VorbisStream.packet(mut v: VorbisStream, b: [u8], h: Header) -> bool nee
     if v.l.trimmed {
         let next: Option<u8> = if v.at + v.l.prefix < v.l.end { .Some(b[v.at + v.l.prefix]) } else { .None }
         rebuild_packet(b[p.at..v.at], next, v.modes, mut v.previous_long, mut v.whole)?
-        set_packet(mut v.d, v.whole)?
+        set_packet(mut v.d, v.whole, false)?
     } else {
-        set_packet(mut v.d, b[p.at..v.at])?
+        set_packet(mut v.d, b[p.at..v.at], false)?
     }
     let rc = Vorbis.synthesis(mut v.d.vb, mut v.d.op)
     // OV_ENOTAUDIO: skipped, as in vgmstream.
     if rc == -135 { return true }
     if rc != 0 || Vorbis.block_in(mut v.d.vd, mut v.d.vb) != 0 { return false }
-    v.d.op[5] += 1
+    v.d.count += 1
     true
 }
 
