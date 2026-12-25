@@ -39,7 +39,7 @@ archive() {
     mkdir -p "$dir"
     for c in "$@"; do
         # shellcheck disable=SC2086
-        $cc -O3 -DNDEBUG -w $flags -c "$c" -o "$dir/$(basename "$c" .c).o"
+        $cc -O3 -DNDEBUG -w $flags -c "$c" -o "$dir/$(basename "$c" .c).o" || exit 1
     done
     rm -f "vendor/lib/$name"
     $ar rcs "vendor/lib/$name" "$dir"/*.o 2>/dev/null
@@ -59,16 +59,17 @@ build_lame() {
     cp -f libmp3lame/.libs/libmp3lame.a "$root/vendor/lib/"
 }
 # On Windows there is no configure. This is LAME's own config for it, without the approximate
-# logarithm that the other systems don't use either.
+# logarithm, which the other systems don't use either. Blood's programs need AVX2 anyway, so LAME is
+# built for it and doesn't have to ask the processor.
 build_lame_windows() {
     lame=vendor/src/lame-4.1
     mkdir -p vendor/obj/config
-    grep -v USE_FAST_LOG $lame/configMS.h > vendor/obj/config/config.h
+    grep -v -e USE_FAST_LOG -e HAVE_AVX512_INTRINSICS $lame/configMS.h > vendor/obj/config/config.h
     set --
-    for f in "$lame"/libmp3lame/*.c "$lame"/libmp3lame/vector/xmm*.c "$lame"/libmp3lame/vector/avx*.c; do
+    for f in "$lame"/libmp3lame/*.c "$lame"/libmp3lame/vector/xmm*.c "$lame"/libmp3lame/vector/avx2*.c; do
         case $f in */mpglib_interface.c) ;; *) set -- "$@" "$f" ;; esac
     done
-    archive mp3lame "-std=gnu17 -ffast-math -fomit-frame-pointer -DHAVE_CONFIG_H -Ivendor/obj/config \
+    archive mp3lame "-std=gnu17 -mavx2 -ffast-math -fomit-frame-pointer -DHAVE_CONFIG_H -Ivendor/obj/config \
         -I$lame -I$lame/include -I$lame/libmp3lame" "$@"
 }
 if [ -n "$windows" ]; then build_lame_windows; else (build_lame); fi || { echo "LAME didn't build: see vendor/obj/lame/*.log" >&2; exit 1; }
