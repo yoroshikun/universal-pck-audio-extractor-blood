@@ -1,0 +1,187 @@
+diff -ru a/libmp3lame/psymodel.c b/libmp3lame/psymodel.c
+--- a/libmp3lame/psymodel.c	2026-12-26 09:22:35
++++ b/libmp3lame/psymodel.c	2026-12-26 09:22:35
+@@ -1,3 +1,4 @@
++/* Changed 2026-12-26 for pck_extractor (tools/lame.patch): faster, with the same output. */
+ /*
+  *      psymodel.c
+  *
+@@ -345,7 +346,11 @@
+             return m1 + m2;
+         }
+         else {
+-            int     i = (int) (FAST_LOG10_X(ratio, 16.0f));
++            /* (int) (log10(ratio) * 16): these are the first floats that give 1 to 8 */
++            int     i = (ratio >= 0x1.279fccp+0f) + (ratio >= 0x1.5561aap+0f)
++                + (ratio >= 0x1.8a38ap+0f) + (ratio >= 0x1.c73d52p+0f)
++                + (ratio >= 0x1.06d9eap+1f) + (ratio >= 0x1.2f892ep+1f)
++                + (ratio >= 0x1.5e848ap+1f) + (ratio >= 0x1.94c584p+1f);
+             return (m1 + m2) * table2[i];
+         }
+     }
+diff -ru a/libmp3lame/quantize_pvt.c b/libmp3lame/quantize_pvt.c
+--- a/libmp3lame/quantize_pvt.c	2026-12-26 09:22:35
++++ b/libmp3lame/quantize_pvt.c	2026-12-26 09:22:35
+@@ -1,3 +1,4 @@
++/* Changed 2026-12-26 for pck_extractor (tools/lame.patch): faster, with the same output. */
+ /*
+  *      quantize_pvt source file
+  *
+@@ -172,6 +173,41 @@
+ FLOAT   pow20[Q_MAX + Q_MAX2 + 1];
+ FLOAT   ipow20[Q_MAX];
+ FLOAT   pow43[PRECALC_SIZE];
++/* log10(x) rounded to float, for positive normal floats: the same as (float) log10(x),
++ * which was checked for every one of them. */
++static double log_inv[128], log_val[128];
++static void init_float_log10(void)
++{
++    int i;
++    for (i = 0; i < 128; i++) {
++        double const c = 1.0 + (i + 0.5) / 128.0;
++        log_inv[i] = 1.0 / c;
++        log_val[i] = log10(c);
++    }
++}
++static inline float float_log10(float x)
++{
++    uint32_t u;
++    double m, r, y, lo, hi;
++    int i, e;
++    memcpy(&u, &x, 4);
++    e = (int) (u >> 23) - 127;
++    i = (u >> 16) & 127;
++    u = (u & 0x7fffffu) | 0x3f800000u;
++    { float f; memcpy(&f, &u, 4); m = f; }
++    r = m * log_inv[i] - 1.0;      /* |r| < 1/256 */
++    y = r * r;
++    y = r * 0.43429448190325182765
++        + y * ((-0.21714724095162591383 + r * 0.14476482730108394255)
++        + y * ((-0.10857362047581295691 + r * 0.086858896380650365530)
++        + y * (-0.072382413650541971275 + r * 0.062042068843321689)));
++    y += log_val[i] + e * 0.30102999566398119521;
++    /* Too close to halfway between two floats to be sure: ask the library. */
++    lo = y - 4e-14; hi = y + 4e-14;
++    if ((float) lo != (float) hi) return (float) log10(x);
++    return (float) y;
++}
++
+ /* initialized in first call to iteration_init */
+ #if TAKEHIRO_IEEE754_HACK
+ FLOAT   adj43asm[PRECALC_SIZE];
+@@ -361,6 +397,7 @@
+             pow20[i] = pow(2.0, (double) (i - GLOBAL_GAIN_UNITY - Q_MAX2) * 0.25);
+ 
+         huffman_init(gfc);
++        init_float_log10();
+         init_xrpow_core_init(gfc);
+ 
+         sel = 1;/* RH: all modes like vbr-new (cfg->vbr == vbr_mt || cfg->vbr == vbr_mtrh) ? 1 : 0;*/
+@@ -904,7 +941,7 @@
+             distort_ = r_l3_xmin * noise;
+ 
+             /* multiplying here is adding in dB, but can overflow */
+-            noise = FAST_LOG10(Max(distort_, 1E-20f));
++            noise = float_log10(Max(distort_, 1E-20f));
+ 
+             if (prev_noise) {
+                 /* save noise values */
+diff -ru a/libmp3lame/takehiro.c b/libmp3lame/takehiro.c
+--- a/libmp3lame/takehiro.c	2026-12-26 09:22:35
++++ b/libmp3lame/takehiro.c	2026-12-26 09:22:35
+@@ -1,3 +1,4 @@
++/* Changed 2026-12-26 for pck_extractor (tools/lame.patch): faster, with the same output. */
+ /*
+  *	MP3 huffman table selecting and bit counting
+  *
+@@ -650,42 +651,44 @@
+ }
+ 
+ 
++/* The lengths of three neighbouring tables in one word, 16 bits each: a region
++ * has at most 288 pairs of at most 19 bits, so the sums can't run over. */
++static uint64_t hlen_from3[3][256];
++
++void
++init_hlen_from3(void)
++{
++    static const int first[3] = { 7, 10, 13 };
++    int     k;
++    unsigned int i;
++    for (k = 0; k < 3; k++) {
++        int const t = first[k];
++        for (i = 0; i < ht[t].xlen * ht[t].xlen; i++)
++            hlen_from3[k][i] = ht[t].hlen[i] | (uint64_t) ht[t + 1].hlen[i] << 16
++                | (uint64_t) ht[t + 2].hlen[i] << 32;
++    }
++}
++
+ inline static int
+ count_bit_noESC_from3(const int *ix, const int *end, int max, unsigned int * s,
+                       LAME_UNUSED vector_impl_t impl)
+ {
+-    int t1 = huf_tbl_noESC[max - 1];
+-    /* No ESC-words */
+-    unsigned int sum1 = 0;
+-    unsigned int sum2 = 0;
+-    unsigned int sum3 = 0;
+-    const unsigned int xlen = ht[t1].xlen;
+-    const uint8_t *const hlen1 = ht[t1].hlen;
+-    const uint8_t *const hlen2 = ht[t1 + 1].hlen;
+-    const uint8_t *const hlen3 = ht[t1 + 2].hlen;
+-    int     t;
++    int const t1 = huf_tbl_noESC[max - 1];
++    unsigned int const xlen = ht[t1].xlen;
++    const uint64_t *const table = hlen_from3[(t1 - 7) / 3];
++    uint64_t sum = 0;
++    unsigned int sum1, sum2, sum3;
++    int     t = t1;
+ 
+-#if defined( HAVE_SSE2_INTRINSICS )
+-    if (impl >= VECTOR_IMPL_SSE2 && end - ix >= TABLE_SEARCH_VECTOR_MIN) {
+-        unsigned int sums[3];
+-
+-        count_bit_noESC_from3_sse2(ix, end, (int) xlen, hlen1, hlen2, hlen3, sums);
+-        sum1 = sums[0];
+-        sum2 = sums[1];
+-        sum3 = sums[2];
+-    }
+-    else
+-#endif
+     do {
+-        unsigned int x0 = *ix++;
+-        unsigned int x1 = *ix++;
+-        unsigned int x = x0 * xlen + x1;
+-        sum1 += hlen1[x];
+-        sum2 += hlen2[x];
+-        sum3 += hlen3[x];
++        unsigned int const x0 = *ix++;
++        unsigned int const x1 = *ix++;
++        sum += table[x0 * xlen + x1];
+     } while (ix < end);
++    sum1 = sum & 0xffffu;
++    sum2 = (sum >> 16) & 0xffffu;
++    sum3 = sum >> 32;
+ 
+-    t = t1;
+     if (sum1 > sum2) {
+         sum1 = sum2;
+         t++;
+@@ -696,7 +699,7 @@
+     }
+     *s += sum1;
+ 
+-    return t;  
++    return t;
+ }
+ 
+ 
+@@ -1501,6 +1504,8 @@
+ huffman_init(lame_internal_flags * const gfc)
+ {
+     int     i;
++
++    init_hlen_from3();
+ 
+     /* Ascending, so the widest implementation the machine offers is the one
+        left standing, and a tier that has no routines of its own still gets

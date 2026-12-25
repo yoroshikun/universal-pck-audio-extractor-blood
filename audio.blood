@@ -60,31 +60,31 @@ priv fn loop_source(l: Loop, at: u64) -> u64 {
     if at < l.end { at } else { l.start + (at - l.start) % (l.end - l.start) }
 }
 
-/// Plays a loop out of decoded 16-bit samples.
-pub fn play_loop_i16(src: [i16], l: Loop, rate: u32) -> Vec<i16> requires l.start < l.end && l.end <= src.len() {
+/// Samples `from..to` of a track that loops, out of its decoded samples.
+pub fn play_loop_i16(src: [i16], l: Loop, rate: u32, from: u64, to: u64, mut out: Vec<i16>) requires l.start < l.end && l.end <= src.len() {
     let p = playback(l, rate)
-    let out: Vec<i16> = Vec.with_capacity(p.body + p.fade)
-    for at in 0..p.body + p.fade {
+    for at in from..to {
         let s = src[loop_source(l, at)]
         out.push(if at < p.body { s } else { (s.to_f32() * fade_gain(p, at)).to_i16() })
     }
-    out
 }
 
 /// Truncates like vgmstream does; `to_i16` clamps.
 @inline(always)
 pub fn float_to_i16(x: f32) -> i16 { (x * 32767.0).to_i16() }
 
-/// Samples `from..to` of every channel as interleaved little-endian bytes.
-pub fn interleave(p: Pcm, from: u64, to: u64, mut out: Vec<u8>) requires from <= to {
-    let ch = p.channels.len()
-    let size = (to - from) * ch * 2
-    out.resize_u8(size, 0)
+/// Appends the samples of every channel as interleaved little-endian bytes.
+pub fn interleave(channels: Vec<Vec<i16>>, mut out: Vec<u8>) {
+    let ch = channels.len()
+    if ch == 0 { return }
+    let had = out.len()
+    let end = had + channels[0].len() * ch * 2
+    out.resize_u8(end, 0)
     if ch == 2 {
-        weave_stereo(p.channels[0].view_of()[from..to], p.channels[1].view_of()[from..to], mut out.slice_mut(0, size))
+        weave_stereo(channels[0], channels[1], mut out.slice_mut(had, end))
         return
     }
-    for c in 0..ch { weave(p.channels[c].view_of()[from..to], c, ch, mut out.slice_mut(0, size)) }
+    for c in 0..ch { weave(channels[c], c, ch, mut out.slice_mut(had, end)) }
 }
 
 priv fn weave_stereo(l: [i16], r: [i16], mut out: [u8]) requires r.len() == l.len() && out.len() == l.len() * 4 {
@@ -96,4 +96,15 @@ priv fn weave_stereo(l: [i16], r: [i16], mut out: [u8]) requires r.len() == l.le
 
 priv fn weave(s: [i16], ch: u64, channels: u64, mut out: [u8]) {
     for i in 0..s.len() { std.bytes.store_u16_le_slice(mut out, (i * channels + ch) * 2, s[i].to_u16()) }
+}
+
+pub fn add<T: Copy>(mut v: Vec<T>, more: [T]) {
+    v.reserve(more.len())
+    for x in more { v.push(x.clone()) }
+}
+
+/// Makes `v` longer by `n`.
+pub fn grow<T: Copy>(mut v: Vec<T>, n: u64, fill: T) {
+    v.reserve(n)
+    for _ in 0..n { v.push(fill.clone()) }
 }

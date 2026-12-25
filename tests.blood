@@ -39,6 +39,49 @@ test "Platinum ADPCM steps match vgmstream's table" {
     }
 }
 
+/// Decodes a whole `.wem`, loops played out.
+priv fn decode(b: [u8], h: Header) -> Pcm needs { Vorbis, CMemory } fails { AudioError } {
+    try { decode_with(b, h, false)? } catch {
+        AudioError.Malformed => decode_with(b, h, true)?
+        _ => ?
+    }
+}
+
+priv fn decode_with(b: [u8], h: Header, other_table: bool) -> Pcm needs { Vorbis, CMemory } fails { AudioError } {
+    let s = open_source(b, h, other_table)?
+    defer close_source(mut s)
+    let channels: Vec<Vec<i16>> = [[] for _ in 0..h.channels]
+    let block: Vec<Vec<i16>> = []
+    while !s.done() {
+        s.next(b, mut block)?
+        for ch in 0..channels.len() { channels[ch].append_copy(block[ch]) }
+    }
+    Pcm { rate: h.rate, channels }
+}
+
+priv fn encode_flac(p: Pcm, bits: u32) -> Vec<u8> fails { AudioError } {
+    let f = FlacStream.new(p.rate, p.channels.len(), bits)?
+    f.push(p.channels, true)?
+    let head = f.header()
+    for i in 0..head.len() { f.out[i] = head[i] }
+    f.out
+}
+
+priv fn encode_wav(p: Pcm) -> Vec<u8> {
+    let out = wav_header(p.rate, p.channels.len(), p.frames())
+    interleave(p.channels, mut out)
+    out
+}
+
+priv fn encode_mp3(p: Pcm, kbps: u32) -> Vec<u8> needs { Lame } fails { AudioError } {
+    let m = open_mp3(p.rate, p.channels.len(), kbps)?
+    defer close_mp3(m)
+    m.push(p.channels, true)?
+    let head = m.header()
+    for i in 0..head.len() { m.out[i] = head[i] }
+    m.out.clone()
+}
+
 priv fn hex(b: [u8]) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for x in b { out.push_hex(x.to_u64(), 2, .Lower) }
@@ -47,14 +90,41 @@ priv fn hex(b: [u8]) -> str {
 
 priv fn samples_hash(p: Pcm) -> str {
     let bytes: Vec<u8> = []
-    interleave(p, 0, p.frames(), mut bytes)
+    interleave(p.channels, mut bytes)
     hex(std.crypto.sha256(bytes))
 }
 
-/// `expected.txt` holds hashes of what the original program (`vgmstream-cli` for the loops) wrote.
+/// `samples.bin` has every 101st sample of the fixtures, interleaved, one track after another.
+priv const SAMPLE_GAP: u64 = 101
+
+/// How far `p` is from its stored samples, which start at `at`. Moves `at` past them.
+priv fn worst_error(p: Pcm, stored: [u8], mut at: u64) -> i32 {
+    let bytes: Vec<u8> = []
+    interleave(p.channels, mut bytes)
+    let worst: i32 = 0
+    let i: u64 = 0
+    while i * 2 < bytes.len() {
+        let d = std.bytes.load_i16_le(bytes, i * 2).to_i32() - std.bytes.load_i16_le(stored, at).to_i32()
+        worst = std.num.max<i32>(worst, d.abs())
+        at += 2
+        i += SAMPLE_GAP
+    }
+    worst
+}
+
+/// `expected.txt` holds hashes of what the original program (`vgmstream-cli` for the loops) wrote on
+/// a Mac. libvorbis rounds a few samples the other way when another compiler builds it.
+priv fn check_hash(expected: str, package: str, track: str, p: Pcm) {
+    let line = "$package $track ${p.rate} ${p.channels.len()} ${samples_hash(p)}\n"
+    // Shown if it fails: the fixture that differs.
+    if std.os.target() is .MacOs { assert (if expected.contains(line) { "" } else { line }) == "" }
+}
+
 test "every fixture decodes to the original program's samples" {
     provide { std.sys.Host, Vorbis, CMemory } {
         let expected = std.sys.Fs.read_text("tests/fixtures/expected.txt")?
+        let stored = std.sys.Fs.read("tests/fixtures/samples.bin")?
+        let at: u64 = 0
         let seen: u64 = 0
         for package in ["bigendian", "codecs", "loops", "surround", "tiny"] {
             let data = std.sys.Fs.read("tests/fixtures/$package.pck")?
@@ -62,14 +132,51 @@ test "every fixture decodes to the original program's samples" {
             assert s.broken == 0
             for w in s.wems {
                 let wem = data.view_of()[w.start..w.start + w.len]
-                let p = decode(wem, parse_header(wem)?)?
-                let line = "$package ${w.name} ${p.rate} ${p.channels.len()} ${samples_hash(p)}\n"
-                // Shown if it fails: the fixture that differs.
-                assert (if expected.contains(line) { "" } else { line }) == ""
+                let h = parse_header(wem)?
+                let p = decode(wem, h)?
+                check_hash(expected, package, w.name, p)
+                assert worst_error(p, stored, mut at) <= (if h.codec is .Vorbis { 1 } else { 0 })
                 seen += 1
             }
         }
         assert seen == 26
+        assert at == stored.len()
+    }
+}
+
+test "a whole run writes every sample, whichever formats are on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Vorbis, CMemory, Lame } {
+        let expected = std.sys.Fs.read_text("tests/fixtures/expected.txt")?
+        let dir = std.r#test.TempDir.with_prefix("pck_extractor")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let top: str = dir.path().clone()
+        std.sys.Fs.make_dir_all("$top/input")?
+        for name in ["loops", "surround"] {
+            let _ = std.sys.Fs.copy_file("tests/fixtures/$name.pck", "$top/input/$name.pck")?
+        }
+        for encode in [false, true] {
+            let c = Config { cleanup: false }
+            c.flac.encode = encode
+            c.mp3.encode = encode
+            // Rates of their own, so that both are resampled.
+            c.flac.sample_rate = 48000
+            c.mp3.sample_rate = 32000
+            assert extract(top, c)? == 0
+            for name in ["loops", "surround"] {
+                let wavs = std.sys.Fs.list("$top/output/wav/$name")?
+                assert wavs.len() > 0
+                for e in wavs {
+                    let p = read_wav(std.sys.Fs.read("$top/output/wav/$name/${e.name}")?)?
+                    let track = e.name[0..e.name.len() - 4]
+                    check_hash(expected, name, track, p)
+                    if !encode { continue }
+                    let samples = p.frames() * 48000 / p.rate.to_u64()
+                    let info = flac.probe(std.sys.Fs.read("$top/output/flac/$name/$track.flac")?)?
+                    assert info.samples_per_channel + 2 >= samples && info.samples_per_channel <= samples + 2
+                    assert std.sys.Fs.exists("$top/output/mp3/$name/$track.mp3")?
+                }
+            }
+        }
     }
 }
 
@@ -100,17 +207,37 @@ priv fn tone(rate: u32, n: u64) -> Vec<i16> {
     [(std.f64.sin(i.to_f64() * 440.0 * 2.0 * std.f64.PI / rate.to_f64()) * 12000.0).to_i16() for i in 0..n]
 }
 
+/// `src` resampled in pieces of `piece` samples.
+priv fn resample(r: Resampler, src: Vec<i16>, piece: u64) -> Vec<f32> {
+    let s = Stretch.new(r, 1)
+    let all_of_it: Vec<f32> = []
+    let out: Vec<Vec<f32>> = []
+    let at: u64 = 0
+    while true {
+        let end = std.num.min<u64>(at + piece, src.len())
+        let part: Vec<i16> = src.view_of()[at..end].to_vec()
+        s.run([part], end == src.len(), mut out)
+        all_of_it.append_copy(out[0])
+        at = end
+        if at == src.len() { return all_of_it }
+    }
+    all_of_it
+}
+
 test "a resampled tone is the same tone, at every length" {
     for from in [8000u32, 22050, 24000, 32000, 48000, 96000] {
         let r = Resampler.new(from, 44100)
-        let out = round_i16(r.run(tone(from, from.to_u64())))
+        let out = round_i16(resample(r, tone(from, from.to_u64()), from.to_u64()))
         assert out.len() == 44100
         let want = tone(44100, 44100)
         let worst: i32 = 0
         // The edges are made up, so they don't have to match.
         for i in 2000..42000u64 { worst = std.num.max<i32>(worst, (out[i].to_i32() - want[i].to_i32()).abs()) }
         assert worst <= 40
-        for n in 0..200u64 { assert r.run(tone(from, n)).len() <= n * 44100 / from.to_u64() + 1 }
+        for n in 0..200u64 { assert resample(r, tone(from, n), n).len() <= n * 44100 / from.to_u64() + 1 }
+        // In pieces of any size, it is the same to the bit.
+        let whole = resample(r, tone(from, 9000), 9000)
+        for piece in [1u64, 7, 64, 1000, 8999] { assert resample(r, tone(from, 9000), piece) == whole }
     }
 }
 
@@ -118,7 +245,7 @@ test "FLAC and WAV keep every sample" {
     for channels in 1..9u64 {
         let p = Pcm { rate: 44100, channels: [tone(8000 + ch.to_u32() * 1000, 5000) for ch in 0..channels] }
         let raw: Vec<u8> = []
-        interleave(p, 0, 5000, mut raw)
+        interleave(p.channels, mut raw)
         let back: Vec<u8> = []
         let format = flac.decode_into(encode_flac(p, 16)?, raw.len(), mut back)?
         assert format.channels.to_u64() == channels

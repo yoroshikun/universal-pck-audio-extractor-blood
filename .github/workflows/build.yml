@@ -1,0 +1,58 @@
+# Builds, tests and packs the program on every system it supports.
+name: build
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BLOOD: 0.0.23
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, blood: macos-arm64.tar.gz }
+          - { os: ubuntu-24.04, blood: linux-x86_64.tar.gz }
+          - { os: ubuntu-24.04-arm, blood: linux-arm64.tar.gz }
+          - { os: windows-2025, blood: windows-x86_64.zip }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          file=blood-$BLOOD-${{ matrix.blood }}
+          mkdir -p ~/toolchain && cd ~/toolchain
+          gh release download "v$BLOOD" --repo anomalyco/blood -p "$file" -p SHA256SUMS.txt
+          grep " \*\?$file\$" SHA256SUMS.txt > sum.txt
+          if command -v sha256sum >/dev/null; then sha256sum -c sum.txt; else shasum -a 256 -c sum.txt; fi
+          case $file in *.zip) unzip -q "$file" ;; *) tar -xzf "$file" ;; esac
+          bin=$(dirname "$(find "$PWD" -maxdepth 2 \( -name blood -o -name blood.exe \) -type f | head -1)")
+          if command -v cygpath >/dev/null; then bin=$(cygpath -w "$bin"); fi
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: tools/build.sh
+      - name: Test
+        run: blood test
+      - name: Convert the fixtures
+        run: |
+          mkdir -p run/input
+          cp tests/fixtures/*.pck run/input/
+          cp resources/config.json run/
+          build/pck_extractor run
+          test "$(find run/output/flac -name '*.flac' | wc -l)" -eq 26
+          test "$(find run/output/mp3 -name '*.mp3' | wc -l)" -eq 26
+      - name: Pack
+        run: tools/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error

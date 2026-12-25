@@ -9,5 +9,13 @@ Package {
             libs: ["mp3lame", "vorbis", "ogg"]
             lib_dirs: ["vendor/lib"]
         }
+        windows: Link {
+            libs: ["mp3lame", "vorbis", "ogg"]
+            lib_dirs: ["vendor/lib"]
+        }
+        linux: Link {
+            libs: ["mp3lame", "vorbis", "ogg", "m"]
+            lib_dirs: ["vendor/lib"]
+        }
     }
 }

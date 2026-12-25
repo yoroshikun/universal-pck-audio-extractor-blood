@@ -106,7 +106,7 @@ pub fn parse_header(b: [u8]) -> Header fails { AudioError } {
         // A packet has at least one byte and gives at most 4096 samples.
         if frames > (data.size + 1) * 4096 { fail .Malformed }
     }
-    if codec is .PtAdpcm(size) { frames = data.size / (channels * size) * (2 + (size - 5) * 2) }
+    if codec is .PtAdpcm(size) { frames = data.size / (channels * size) * pt_frames(size) }
 
     let looped: Option<Loop> = .None
     if smpl is .Some(s) && s.size >= 0x34 {
@@ -118,20 +118,89 @@ pub fn parse_header(b: [u8]) -> Header fails { AudioError } {
     Header { big, tag, codec, channels, rate, fmt, data, vorb, meta, extra_size, frames, looped }
 }
 
-/// Decodes a whole `.wem`, loops played out.
-pub fn decode(b: [u8], h: Header) -> Pcm needs { Vorbis, CMemory } fails { AudioError } {
-    match h.codec {
-        .Pcm16 => play(decode_pcm16(b, h), h)
-        .Ima => play(decode_ima(b, h), h)
-        .PtAdpcm(size) => play(decode_ptadpcm(b, h, size), h)
-        .Vorbis => play(decode_vorbis(b, h)?, h)
-        .Other => fail .NeedsVgmstream(h.tag)
-    }
+/// Samples per channel in one step of the work, and at least that many in a decoded block. A multiple
+/// of every ADPCM block.
+pub const STEP: u64 = 65536
+
+/// A `.wem` being decoded, a block at a time.
+pub struct Source {
+    pub rate: u32
+    priv h: Header
+    /// Samples given out so far, and in all.
+    priv at: u64
+    priv total: u64
+    /// One, for Vorbis.
+    priv vorbis: Vec<VorbisStream>
+    /// Every sample, if the track was decoded in one go: loops need to jump back.
+    priv whole: Option<Vec<Vec<i16>>>
 }
 
-priv fn play(move channels: Vec<Vec<i16>>, h: Header) -> Pcm {
-    let .Some(l) = h.looped else { return Pcm { rate: h.rate, channels } }
-    let out: Vec<Vec<i16>> = []
-    for c in channels { out.push(play_loop_i16(c, l, h.rate)) }
-    Pcm { rate: h.rate, channels: out }
+/// Starts decoding. `other_table` is for Vorbis files that turn out `.Malformed` without it.
+pub fn open_source(b: [u8], h: Header, other_table: bool) -> Source needs { Vorbis, CMemory } fails { AudioError } {
+    if h.codec is .Other { fail .NeedsVgmstream(h.tag) }
+    let s = Source { rate: h.rate, h, at: 0, total: h.frames, vorbis: [], whole: .None }
+    if h.codec is .Vorbis { s.vorbis.push(open_vorbis(b, h, other_table)?) }
+    errdefer close_source(mut s)
+    if h.looped is .Some(_) {
+        let all_of_it: Vec<Vec<i16>> = [Vec.with_capacity(h.frames) for _ in 0..h.channels]
+        while s.at < s.total { s.decode_some(b, mut all_of_it)? }
+        close_source(mut s)
+        s.whole = .Some(all_of_it)
+        s.at = 0
+        s.total = h.played()
+    }
+    s
+}
+
+/// The same for samples that are decoded already.
+pub fn source_of(move p: Pcm) -> Source {
+    let total = p.frames()
+    let Pcm { rate, channels } = move p
+    let none = Chunk { at: 0, size: 0 }
+    let h = Header {
+        big: false, tag: 0, codec: .Other, channels: channels.len(), rate, fmt: none, data: none,
+        vorb: .None, meta: .None, extra_size: 0, frames: total, looped: .None,
+    }
+    Source { rate, h, at: 0, total, vorbis: [], whole: .Some(channels) }
+}
+
+pub fn close_source(mut s: Source) needs { Vorbis, CMemory } {
+    for v in mut s.vorbis { close_vorbis(mut v) }
+    s.vorbis.clear()
+}
+
+pub fn Source.done(s: Source) -> bool { s.at >= s.total }
+
+pub fn Source.channels(s: Source) -> u64 { s.h.channels }
+
+pub fn Source.frames(s: Source) -> u64 { s.total }
+
+/// Appends about `STEP` samples to each channel of `out`.
+priv fn Source.decode_some(mut s: Source, b: [u8], mut out: Vec<Vec<i16>>) needs { Vorbis, CMemory } fails { AudioError } {
+    let to = std.num.min<u64>(s.at + STEP, s.total)
+    match s.h.codec {
+        .Pcm16 => decode_pcm16(b, s.h, s.at, to, mut out)
+        .Ima => decode_ima(b, s.h, s.at, to, mut out)
+        .PtAdpcm(size) => decode_ptadpcm(b, s.h, size, s.at, to, mut out)
+        .Vorbis => for v in mut s.vorbis { to = s.at + v.decode_some(b, s.h, s.total - s.at, mut out)? }
+        .Other => fail .NeedsVgmstream(s.h.tag)
+    }
+    s.at = to
+}
+
+/// Replaces `out` with the next block. Nothing is left once `done`.
+pub fn Source.next(mut s: Source, b: [u8], mut out: Vec<Vec<i16>>) needs { Vorbis, CMemory } fails { AudioError } {
+    for c in mut out { c.clear() }
+    let to = std.num.min<u64>(s.at + STEP, s.total)
+    if s.whole is .Some(all_of_it) {
+        while out.len() < all_of_it.len() { out.push([]) }
+        for ch in 0..all_of_it.len() {
+            if s.h.looped is .Some(l) { play_loop_i16(all_of_it[ch], l, s.h.rate, s.at, to, mut out[ch]) }
+            else { add(mut out[ch], all_of_it[ch].view_of()[s.at..to]) }
+        }
+        s.at = to
+        return
+    }
+    while out.len() < s.h.channels { out.push([]) }
+    if !s.done() { s.decode_some(b, mut out)? }
 }

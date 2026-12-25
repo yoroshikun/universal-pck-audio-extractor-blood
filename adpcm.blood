@@ -2,19 +2,16 @@
 /// `ptadpcm_decoder.c`.
 namespace pck_extractor
 
-priv fn decode_pcm16(b: [u8], h: Header) -> Vec<Vec<i16>> {
-    let out: Vec<Vec<i16>> = []
+/// Appends samples `from..to` of each channel.
+priv fn decode_pcm16(b: [u8], h: Header, from: u64, to: u64, mut out: Vec<Vec<i16>>) {
     let d = b[h.data.at..h.data.at + h.data.size]
     for ch in 0..h.channels {
-        let v: Vec<i16> = Vec.filled(h.frames, 0)
-        let at = ch * 2
-        for i in 0..h.frames {
-            v[i] = read_u16(d, at, h.big).to_i16()
+        let at = (from * h.channels + ch) * 2
+        for _ in from..to {
+            out[ch].push(read_u16(d, at, h.big).to_i16())
             at += h.channels * 2
         }
-        out.push(v)
     }
-    out
 }
 
 const IMA_STEPS: [i32; 89] = [
@@ -30,22 +27,22 @@ const IMA_INDEX: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8]
 priv fn clamp16(x: i32) -> i32 { if x > 32767 { 32767 } else if x < -32768 { -32768 } else { x } }
 
 /// Wwise IMA: a 36-byte block per channel, each a sample, a step index and 63 used nibbles.
-priv fn decode_ima(b: [u8], h: Header) -> Vec<Vec<i16>> {
-    let out: Vec<Vec<i16>> = []
+/// Appends samples `from..to`; `from` must be the start of a block.
+priv fn decode_ima(b: [u8], h: Header, from: u64, to: u64, mut out: Vec<Vec<i16>>) requires from % 64 == 0 {
     let end = h.data.at + h.data.size
     for ch in 0..h.channels {
-        let v: Vec<i16> = Vec.with_capacity(h.frames)
-        let at = h.data.at + ch * 0x24
-        while v.len() < h.frames {
+        let left = to - from
+        let at = h.data.at + (from / 64 * h.channels + ch) * 0x24
+        while left > 0 {
+            let n = std.num.min<u64>(64, left)
+            left -= n
             if at + 0x24 > end {
-                let missing: Vec<i16> = Vec.filled(h.frames - v.len(), 0)
-                v.append_copy(missing)
-                break
+                for _ in 0..n { out[ch].push(0) }
+                continue
             }
             let hist = read_u16(b, at, h.big).to_i16().to_i32()
             let index = std.num.clamp<i32>(b[at + 2].to_i8().to_i32(), 0, 88)
-            v.push(hist.to_i16())
-            let n = std.num.min<u64>(64, h.frames - v.len() + 1)
+            out[ch].push(hist.to_i16())
             for i in 1..n {
                 let k = i - 1
                 let code = (b[at + 4 + k / 2] >> ((k & 1) * 4).to_u8()) & 15
@@ -54,13 +51,11 @@ priv fn decode_ima(b: [u8], h: Header) -> Vec<Vec<i16>> {
                 let delta = ((low * 2 + 1) * step) >> 3
                 hist = clamp16(if code >= 8 { hist - delta } else { hist + delta })
                 index = std.num.clamp<i32>(index + IMA_INDEX[low.to_u64()], 0, 88)
-                v.push(hist.to_i16())
+                out[ch].push(hist.to_i16())
             }
             at += 0x24 * h.channels
         }
-        out.push(v)
     }
-    out
 }
 
 /// Rows 0..=11 of Platinum's step table, for nibbles 8..=15: nibbles 7..=0 step the other way.
@@ -95,32 +90,31 @@ priv fn pt_next(index: u64, nibble: u64) -> u64 {
     if index > 11 { 0 } else { PT_NEXT[index * 8 + k].to_u64() }
 }
 
+/// Samples in a Platinum block of `size` bytes.
+priv fn pt_frames(size: u64) -> u64 { 2 + (size - 5) * 2 }
+
 /// Platinum ADPCM: per channel a block of `size` bytes, two samples, a step index, then nibbles.
-priv fn decode_ptadpcm(b: [u8], h: Header, size: u64) -> Vec<Vec<i16>> {
-    let out: Vec<Vec<i16>> = []
-    let blocks = h.data.size / (size * h.channels)
+/// Appends samples `from..to`, which must be whole blocks.
+priv fn decode_ptadpcm(b: [u8], h: Header, size: u64, from: u64, to: u64, mut out: Vec<Vec<i16>>) {
     for ch in 0..h.channels {
-        let v: Vec<i16> = Vec.with_capacity(h.frames)
-        for n in 0..blocks {
+        for n in from / pt_frames(size)..to / pt_frames(size) {
             let at = h.data.at + (n * h.channels + ch) * size
             let hist2 = std.bytes.load_i16_le(b, at).to_i32()
             let hist1 = std.bytes.load_i16_le(b, at + 2).to_i32()
             let index = std.num.min<u64>(b[at + 4].to_u64(), 12)
-            v.push(hist2.to_i16())
-            v.push(hist1.to_i16())
+            out[ch].push(hist2.to_i16())
+            out[ch].push(hist1.to_i16())
             for pair in b[at + 5..at + size] {
                 for half in 0..2u64 {
                     let nibble = (pair.to_u64() >> (half * 4)) & 15
                     let step = if index > 11 { 0 } else { pt_step(index, nibble) }
                     index = pt_next(index, nibble)
                     let s = clamp16(step + 2 * hist1 - hist2)
-                    v.push(s.to_i16())
+                    out[ch].push(s.to_i16())
                     hist2 = hist1
                     hist1 = s
                 }
             }
         }
-        out.push(v)
     }
-    out
 }

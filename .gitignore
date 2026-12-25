@@ -9,6 +9,7 @@
 /pck_extractor
 
 /build/
+/dist/
 /vendor/
 /resources/processing/
 /resources/output/

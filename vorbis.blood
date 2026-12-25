@@ -179,79 +179,94 @@ priv fn start(mut d: Decoder, b: [u8], h: Header, l: Layout, mut modes: Modes) n
     d.ready = true
 }
 
-/// Where decoded samples go.
-priv struct Output {
-    channels: Vec<Vec<i16>>
-    filled: u64
-    scratch: Vec<f32>
+/// A Vorbis track being decoded.
+pub struct VorbisStream {
+    priv d: Decoder
+    priv l: Layout
+    priv modes: Modes
+    /// The next packet.
+    priv at: u64
+    priv previous_long: bool
+    priv ended: bool
+    priv whole: Vec<u8>
+    priv scratch: Vec<f32>
 }
 
-/// Takes what libvorbis has decoded, up to `frames` in all.
-priv fn drain(mut d: Decoder, mut o: Output, channels: u64, frames: u64) needs { Vorbis, CMemory } {
-    let ready = Vorbis.pcm_out(mut d.vd, mut d.pcm)
-    if ready <= 0 { return }
-    let n = std.num.min<u64>(ready.to_u64(), frames - o.filled)
+/// Nothing says which codebook table a file uses, but libvorbis or the size check refuses the wrong
+/// one. `other_table` picks the second.
+priv fn open_vorbis(b: [u8], h: Header, other_table: bool) -> VorbisStream needs { Vorbis, CMemory } fails { AudioError } {
+    let l = find_layout(b, h)?
+    if other_table {
+        if l.kind != .Aotuv { fail .Malformed }
+        l.kind = .Standard
+    }
+    let d = open_decoder()?
+    errdefer close_decoder(mut d)
+    let modes = Modes {}
+    start(mut d, b, h, l, mut modes)?
+    VorbisStream { d, l, modes, at: l.audio, previous_long: false, ended: false, whole: Vec.with_capacity(MAX_PACKET), scratch: [] }
+}
+
+priv fn close_vorbis(mut v: VorbisStream) needs { Vorbis, CMemory } { close_decoder(mut v.d) }
+
+/// Takes what libvorbis has decoded, up to `most`. The answer is how much that was.
+priv fn VorbisStream.drain(mut v: VorbisStream, channels: u64, most: u64, mut out: Vec<Vec<i16>>) -> u64 needs { Vorbis, CMemory } {
+    let ready = Vorbis.pcm_out(mut v.d.vd, mut v.d.pcm)
+    if ready <= 0 { return 0 }
+    let n = std.num.min<u64>(ready.to_u64(), most)
     let planes: [u64; 8] = [0; 8]
-    let _ = CMemory.load_words(mut planes, d.pcm[0], channels * 8)
-    if o.scratch.len() < n { o.scratch = Vec.filled(n, 0.0) }
+    let _ = CMemory.load_words(mut planes, v.d.pcm[0], channels * 8)
+    if v.scratch.len() < n { v.scratch = Vec.filled(n, 0.0) }
     for ch in 0..channels {
         // Wwise's channels are in WAV order already, unlike other Vorbis files.
         let plane = planes[ch]
-        let _ = CMemory.load_floats(mut o.scratch.slice_mut(0, n), plane, n * 4)
-        to_i16(o.scratch.view_of()[0..n], mut o.channels[ch].slice_mut(o.filled, o.filled + n))
+        let _ = CMemory.load_floats(mut v.scratch.slice_mut(0, n), plane, n * 4)
+        let had = out[ch].len()
+        grow(mut out[ch], n, 0)
+        to_i16(v.scratch.view_of()[0..n], mut out[ch].slice_mut(had, had + n))
     }
-    o.filled += n
-    let _ = Vorbis.read(mut d.vd, ready)
+    let _ = Vorbis.read(mut v.d.vd, ready)
+    n
 }
 
 priv fn to_i16(src: [f32], mut dst: [i16]) requires src.len() == dst.len() {
     for i in 0..src.len() { dst[i] = float_to_i16(src[i]) }
 }
 
-priv fn run(mut d: Decoder, b: [u8], h: Header, l: Layout, modes: Modes, mut o: Output) needs { Vorbis, CMemory } fails { AudioError } {
-    let at = l.audio
-    let previous_long = false
-    let whole: Vec<u8> = Vec.with_capacity(MAX_PACKET)
-    while o.filled < h.frames {
-        // Running out early leaves silence, as in vgmstream.
-        let .Some(p) = packet_at(b, l, at, h.big) else { return }
-        at = p.at + p.size
-        if l.trimmed {
-            let next: Option<u8> = if at + l.prefix < l.end { .Some(b[at + l.prefix]) } else { .None }
-            rebuild_packet(b[p.at..at], next, modes, mut previous_long, mut whole)?
-            set_packet(mut d, whole)?
-        } else {
-            set_packet(mut d, b[p.at..at])?
-        }
-        let rc = Vorbis.synthesis(mut d.vb, mut d.op)
-        // OV_ENOTAUDIO: skipped, as in vgmstream.
-        if rc == -135 { continue }
-        if rc != 0 || Vorbis.block_in(mut d.vd, mut d.vb) != 0 { return }
-        d.op[5] += 1
-        drain(mut d, mut o, h.channels, h.frames)
+/// Decodes one packet into libvorbis. `false` at the end.
+priv fn VorbisStream.packet(mut v: VorbisStream, b: [u8], h: Header) -> bool needs { Vorbis, CMemory } fails { AudioError } {
+    let .Some(p) = packet_at(b, v.l, v.at, h.big) else { return false }
+    v.at = p.at + p.size
+    if v.l.trimmed {
+        let next: Option<u8> = if v.at + v.l.prefix < v.l.end { .Some(b[v.at + v.l.prefix]) } else { .None }
+        rebuild_packet(b[p.at..v.at], next, v.modes, mut v.previous_long, mut v.whole)?
+        set_packet(mut v.d, v.whole)?
+    } else {
+        set_packet(mut v.d, b[p.at..v.at])?
     }
+    let rc = Vorbis.synthesis(mut v.d.vb, mut v.d.op)
+    // OV_ENOTAUDIO: skipped, as in vgmstream.
+    if rc == -135 { return true }
+    if rc != 0 || Vorbis.block_in(mut v.d.vd, mut v.d.vb) != 0 { return false }
+    v.d.op[5] += 1
+    true
 }
 
-priv fn decode_with(b: [u8], h: Header, l: Layout) -> Vec<Vec<i16>> needs { Vorbis, CMemory } fails { AudioError } {
-    let d = open_decoder()?
-    defer close_decoder(mut d)
-    let modes = Modes {}
-    start(mut d, b, h, l, mut modes)?
-    let o = Output { channels: [], filled: 0, scratch: [] }
-    for _ in 0..h.channels { o.channels.push(Vec.filled(h.frames, 0)) }
-    run(mut d, b, h, l, modes, mut o)?
-    o.channels
-}
-
-priv fn decode_vorbis(b: [u8], h: Header) -> Vec<Vec<i16>> needs { Vorbis, CMemory } fails { AudioError } {
-    let l = find_layout(b, h)?
-    if l.kind != .Aotuv { return decode_with(b, h, l)? }
-    // Nothing says which table a file uses, but libvorbis or the size check refuses the wrong one.
-    try { decode_with(b, h, l)? } catch {
-        AudioError.Malformed => {
-            l.kind = .Standard
-            decode_with(b, h, l)?
+/// Appends at least `STEP` samples per channel, or `left` if that is less. The answer is how many.
+pub fn VorbisStream.decode_some(mut v: VorbisStream, b: [u8], h: Header, left: u64, mut out: Vec<Vec<i16>>) -> u64
+    needs { Vorbis, CMemory } fails { AudioError } {
+    let want = std.num.min<u64>(left, STEP)
+    let got: u64 = 0
+    while got < want {
+        if !v.ended && !v.packet(b, h)? { v.ended = true }
+        if v.ended {
+            // Running out early leaves silence, as in vgmstream.
+            for ch in 0..h.channels {
+                grow(mut out[ch], want - got, 0)
+            }
+            return want
         }
-        _ => ?
+        got += v.drain(h.channels, left - got, mut out)
     }
+    got
 }

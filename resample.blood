@@ -81,67 +81,36 @@ pub fn Resampler.new(from: u32, to: u32) -> Resampler requires from > 0 && to > 
     }
 }
 
-/// The input with FFmpeg's edges, `len` samples of it, then zeros for the filter to read into.
-priv struct Padded {
-    samples: Vec<f32>
-    len: u64
-}
-
-/// `src` mirrored before the first sample and reflected after the last. `.None` if it is too short
-/// for FFmpeg to give any output.
-priv fn Resampler.pad(r: Resampler, src: [i16]) -> Option<Padded> {
-    let taps = r.taps
-    let n = src.len()
-    let lead = (taps - 1) / 2
-    let x: Vec<f32> = Vec.filled(lead + n + taps + 8, 0.0)
-    lay(src, mut x.slice_mut(lead, lead + n))
-    let len = lead + n
-    let short = n < taps + 1
-    // Normally the mirror comes first, and what gets reflected is what the filter can't use without
-    // more input. An input too short to start on is reflected first, and then mirrored.
-    if !short { mirror(mut x, lead) }
-    let left = if short { n } else { len - r.stop(len) }
-    let extra = (std.num.min<u64>(left, taps) + 1) / 2
-    for j in 0..extra { x[len + j] = x[len - 1 - j] }
-    len += extra
-    if short {
-        if n + extra < taps + 1 { return .None }
-        mirror(mut x, lead)
-    }
-    .Some(Padded { samples: x, len })
-}
-
 priv const SCALE: f32 = 1.0 / 32768.0
-
-priv fn mirror(mut x: Vec<f32>, lead: u64) {
-    for i in 0..lead { x[i] = x[2 * lead - i] }
-}
 
 priv fn lay(src: [i16], mut dst: [f32]) requires src.len() == dst.len() {
     for i in 0..src.len() { dst[i] = src[i].to_f32() * SCALE }
 }
 
-/// How many outputs `len` padded samples give.
-priv fn Resampler.count(r: Resampler, len: u64) -> u64 {
+/// Where the filter stands: an input sample, a phase, and a part of a phase.
+@derive(Copy)
+priv struct Place {
+    at: u64 = 0
+    phase: u64 = 0
+    part: u64 = 0
+}
+
+/// How many outputs there are from `p` on, with `len` input samples.
+priv fn Resampler.count(r: Resampler, p: Place, len: u64) -> u64 {
     if len < r.taps { return 0 }
-    let span = (len - r.taps + 1) * r.phases * r.src_step
+    let end = (len - r.taps + 1) * r.phases * r.src_step
+    let here = (p.at * r.phases + p.phase) * r.src_step + p.part
     let step = r.whole * r.src_step + r.part
-    (span + step - 1) / step
+    if here >= end { 0 } else { (end - here + step - 1) / step }
 }
 
-/// Where the filter stands after all of those.
-priv fn Resampler.stop(r: Resampler, len: u64) -> u64 {
-    let step = r.whole * r.src_step + r.part
-    let at = r.count(len) * step / r.src_step / r.phases
-    std.num.min<u64>(at, len)
-}
-
-priv fn Resampler.filter(r: Resampler, x: [f32], mut out: [f32]) {
+/// Fills `out`. The answer is where the filter stands after it.
+priv fn Resampler.filter(r: Resampler, x: [f32], from: Place, mut out: [f32]) -> Place {
     let bank = r.bank.view_of()
     let whole_vectors = r.taps & ~7u64
-    let at: u64 = 0
-    let phase: u64 = 0
-    let part: u64 = 0
+    let at = from.at
+    let phase = from.phase
+    let part = from.part
     for o in mut out {
         let sum = std.simd.f32x4.splat(0.0)
         let row = phase * r.stride
@@ -168,14 +137,98 @@ priv fn Resampler.filter(r: Resampler, x: [f32], mut out: [f32]) {
             at += 1
         }
     }
+    Place { at, phase, part }
 }
 
-pub fn Resampler.run(r: Resampler, src: [i16]) -> Vec<f32> {
-    let .Some(x) = r.pad(src) else { return [] }
-    let n = r.count(x.len)
-    let out: Vec<f32> = Vec.filled(n, 0.0)
-    r.filter(x.samples, mut out.slice_mut(0, n))
-    out
+/// One track being resampled, a block at a time.
+pub struct Stretch {
+    pub r: Resampler
+    /// Input that is still needed, per channel.
+    priv inputs: Vec<Vec<f32>>
+    priv place: Place
+    /// The mirrored samples before the first are in `inputs`.
+    priv started: bool
+}
+
+pub fn Stretch.new(r: Resampler, channels: u64) -> Stretch {
+    Stretch { r: r.clone(), inputs: [[] for _ in 0..channels], place: Place {}, started: false }
+}
+
+/// Resamples `src`, which is the end of the track if `last`. FFmpeg mirrors the start of the track
+/// and reflects its end.
+pub fn Stretch.run(mut s: Stretch, src: Vec<Vec<i16>>, last: bool, mut out: Vec<Vec<f32>>) requires src.len() == s.inputs.len() {
+    while out.len() < src.len() { out.push([]) }
+    let taps = s.r.taps
+    let lead = (taps - 1) / 2
+    for ch in 0..src.len() {
+        let had = s.inputs[ch].len()
+        let n = src[ch].len()
+        grow(mut s.inputs[ch], n, 0.0)
+        lay(src[ch], mut s.inputs[ch].slice_mut(had, had + n))
+        out[ch].clear()
+    }
+    if src.len() == 0 { return }
+    let len = s.inputs[0].len()
+    if !s.started {
+        // Too short to start on: FFmpeg reflects such a track first, and then mirrors it.
+        let short = len < taps + 1
+        if short && !last { return }
+        let extra = if short { (len + 1) / 2 } else { 0 }
+        if len + extra < taps + 1 { return }
+        for x in mut s.inputs {
+            reflect(mut x, extra)
+            mirror(mut x, lead)
+        }
+        s.started = true
+        len += extra + lead
+        if short {
+            s.advance(len, mut out)
+            return
+        }
+    }
+    let end = s.advance(len, mut out)
+    if last {
+        // What gets reflected is what the filter can't use without more input.
+        let left = len - std.num.min<u64>(end.at, len)
+        let extra = (std.num.min<u64>(left, taps) + 1) / 2
+        for x in mut s.inputs { reflect(mut x, extra) }
+        s.advance(len + extra, mut out)
+        return
+    }
+    // Forget the input that is used up.
+    let used = std.num.min<u64>(end.at, len)
+    for x in mut s.inputs {
+        x.copy_within(0, used, len - used)
+        x.truncate(len - used)
+    }
+    s.place.at -= used
+}
+
+/// Appends every output that `len` input samples give.
+priv fn Stretch.advance(mut s: Stretch, len: u64, mut out: Vec<Vec<f32>>) -> Place {
+    let n = s.r.count(s.place, len)
+    let end = s.place
+    for ch in 0..s.inputs.len() {
+        let had = out[ch].len()
+        grow(mut out[ch], n, 0.0)
+        end = s.r.filter(s.inputs[ch], s.place, mut out[ch].slice_mut(had, had + n))
+    }
+    s.place = end
+    end
+}
+
+/// Appends the last `n` samples again, backwards.
+priv fn reflect(mut x: Vec<f32>, n: u64) requires n <= x.len() {
+    let len = x.len()
+    for j in 0..n { x.push(x[len - 1 - j]) }
+}
+
+/// Puts samples 1 to `n` before the first, backwards.
+priv fn mirror(mut x: Vec<f32>, n: u64) requires n < x.len() {
+    let y: Vec<f32> = Vec.with_capacity(x.len() + n)
+    for i in 0..n { y.push(x[n - i]) }
+    y.append_copy(x)
+    x = y
 }
 
 /// To 16 bits as FFmpeg's ARM code does it: to 32 bits first, then rounded.

@@ -1,58 +1,80 @@
 /// FLAC and WAV files.
 namespace pck_extractor
 
+/// A FLAC file being encoded.
+pub struct FlacStream {
+    /// Encoded bytes to write next. The first 42 are the header, which `header` gives again.
+    pub out: Vec<u8>
+    priv enc: flac.Encoder
+    priv wide: bool
+    /// Samples as bytes, too few yet for a block.
+    priv pending: Vec<u8>
+    priv packet: Vec<u8>
+    priv raw: Vec<u8>
+}
+
 /// FLAC at 16 bits, or at 24 when the settings ask for more: the source never has more than 16, so
 /// the extra bits are zero.
-pub fn encode_flac(p: Pcm, bits: u32) -> Vec<u8> fails { AudioError } {
+pub fn FlacStream.new(rate: u32, channels: u64, bits: u32) -> FlacStream fails { AudioError } {
     let wide = bits > 16
-    let format = flac.Format { sample_rate: p.rate, channels: p.channels.len().to_u8(), bits_per_sample: if wide { 24 } else { 16 } }
+    let format = flac.Format { sample_rate: rate, channels: channels.to_u8(), bits_per_sample: if wide { 24 } else { 16 } }
     let enc = flac.Encoder.new(format) catch { _ => fail .BadOutput }
-    let n = p.frames()
-    let out: Vec<u8> = Vec.with_capacity(n * p.channels.len() * 2 + 4096)
+    let out: Vec<u8> = []
     out.push_bytes(enc.stream_header())
-    let block: Vec<u8> = []
-    let raw: Vec<u8> = []
     let packet: Vec<u8> = Vec.with_capacity(enc.max_encoded_frame_bytes())
+    FlacStream { out, enc, wide, pending: [], packet, raw: [] }
+}
+
+/// Encodes the whole blocks there are, and with `last` the rest too.
+pub fn FlacStream.push(mut f: FlacStream, channels: Vec<Vec<i16>>, last: bool) fails { AudioError } {
+    interleave(channels, mut f.pending)
+    let size = f.enc.block_size() * channels.len() * 2
     let at: u64 = 0
-    while at < n {
-        let end = std.num.min<u64>(at + enc.block_size(), n)
-        interleave(p, at, end, mut block)
-        if wide {
-            raw.clear()
+    while at + size <= f.pending.len() || (last && at < f.pending.len()) {
+        let end = std.num.min<u64>(at + size, f.pending.len())
+        let block = f.pending.view_of()[at..end]
+        if f.wide {
+            f.raw.clear()
             for i in 0..block.len() / 2 {
-                raw.push(0)
-                raw.push(block[i * 2])
-                raw.push(block[i * 2 + 1])
+                f.raw.push(0)
+                f.raw.push(block[i * 2])
+                f.raw.push(block[i * 2 + 1])
             }
+            let _ = f.enc.encode_frame_into(f.raw, mut f.packet) catch { _ => fail .BadOutput }
+        } else {
+            let _ = f.enc.encode_frame_into(block, mut f.packet) catch { _ => fail .BadOutput }
         }
-        let _ = enc.encode_frame_into(if wide { raw } else { block }, mut packet) catch { _ => fail .BadOutput }
-        out.append_copy(packet)
+        f.out.append_copy(f.packet)
         at = end
     }
-    let header = enc.stream_header()
-    for i in 0..header.len() { out[i] = header[i] }
+    let left = f.pending.len() - at
+    f.pending.copy_within(0, at, left)
+    f.pending.truncate(left)
+}
+
+/// The header with the length and checksum, to go over the first one.
+pub fn FlacStream.header(f: FlacStream) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(f.enc.stream_header())
     out
 }
 
-pub fn encode_wav(p: Pcm) -> Vec<u8> {
-    let ch = p.channels.len()
-    let size = (p.frames() * ch * 2).to_u32()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44 + size.to_u64())
+/// The header of a WAV file with `frames` samples per channel.
+pub fn wav_header(rate: u32, channels: u64, frames: u64) -> Vec<u8> {
+    let size = (frames * channels * 2).to_u32()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44)
     out.push_str("RIFF")
     out.push_u32_le(36 + size)
     out.push_str("WAVEfmt ")
     out.push_u32_le(16)
     out.push_u16_le(1)
-    out.push_u16_le(ch.to_u16())
-    out.push_u32_le(p.rate)
-    out.push_u32_le(p.rate * ch.to_u32() * 2)
-    out.push_u16_le(ch.to_u16() * 2)
+    out.push_u16_le(channels.to_u16())
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * channels.to_u32() * 2)
+    out.push_u16_le(channels.to_u16() * 2)
     out.push_u16_le(16)
     out.push_str("data")
     out.push_u32_le(size)
-    let block: Vec<u8> = []
-    interleave(p, 0, p.frames(), mut block)
-    out.push_bytes(block)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -60,5 +82,7 @@ pub fn encode_wav(p: Pcm) -> Vec<u8> {
 pub fn read_wav(b: [u8]) -> Pcm fails { AudioError } {
     let h = parse_header(b)?
     if h.codec != .Pcm16 { fail .Malformed }
-    Pcm { rate: h.rate, channels: decode_pcm16(b, h) }
+    let channels: Vec<Vec<i16>> = [[] for _ in 0..h.channels]
+    decode_pcm16(b, h, 0, h.frames, mut channels)
+    Pcm { rate: h.rate, channels }
 }
