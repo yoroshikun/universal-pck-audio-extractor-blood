@@ -1,0 +1,309 @@
+/// Extracts the audio in Wwise `.pck` packages to FLAC and MP3.
+namespace pck_extractor
+
+/// One package and the folders its tracks go to.
+priv struct Package {
+    path: str
+    name: str
+}
+
+/// One file to convert.
+priv struct Track {
+    package: u64
+    wem: Wem
+    header: Result<Header, AudioError>
+    /// Roughly how long it takes, to start the longest first.
+    cost: u64
+}
+
+@derive(Eq, Show)
+priv enum Outcome {
+    Done
+    Failed(str)
+}
+
+priv struct Places {
+    root: str
+    processing: str
+    output: str
+}
+
+priv fn places(root: str) -> Places {
+    Places { root: root.clone(), processing: std.path.join(root, "processing"), output: std.path.join(root, "output") }
+}
+
+/// Every `.pck` under `dir`, in name order.
+priv fn find_packages(dir: str, mut found: Vec<Package>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir { find_packages(path, mut found)? }
+        else if e.name.ends_with(".pck") && e.name.len() > 4 {
+            let name: str = e.name[0..e.name.len() - 4].clone()
+            found.push(Package { path, name })
+        }
+    }
+}
+
+/// Packages in different folders can have the same name. Later ones get a number, so that their
+/// tracks don't overwrite each other.
+priv fn separate_names(mut packages: Vec<Package>) {
+    let taken: Set<str> = Set.new()
+    for p in mut packages {
+        let name = p.name.clone()
+        let n: u64 = 2
+        while taken.contains(name) {
+            name = "${p.name} ($n)"
+            n += 1
+        }
+        let _ = taken.insert(name.clone())
+        p.name = name
+    }
+}
+
+/// Plain writes: `Fs.write` waits for the disk after every file.
+priv fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Decodes with `vgmstream-cli`, for codecs that aren't built in.
+priv fn decode_outside(wem: [u8], stem: str) -> Pcm needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, AudioError } {
+    let input = "$stem.tmp.wem"
+    let output = "$stem.tmp.wav"
+    save(input, wem)?
+    defer remove_quiet(input)
+    defer remove_quiet(output)
+    let cmd = std.sys.command("vgmstream-cli")
+    cmd.args = ["-o", output.clone(), input.clone()]
+    let _ = std.sys.Process.run(cmd)?
+    read_wav(std.sys.Fs.read(output)?)?
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Every channel of `p` at another sample rate.
+priv fn at_rate(p: Pcm, rate: u32, resamplers: [Resampler]) -> Vec<Vec<f32>> {
+    let r = resampler(p.rate, rate, resamplers)
+    [r.run(c) for c in p.channels]
+}
+
+/// The shared resampler for this change. Only files that `vgmstream-cli` decodes need a new one:
+/// their rate wasn't known earlier.
+priv fn resampler(from: u32, to: u32, ready: [Resampler]) -> Resampler {
+    for r in ready {
+        if r.from == from && r.to == to { return r.clone() }
+    }
+    Resampler.new(from, to)
+}
+
+/// What one track is written as at one sample rate.
+priv struct Version {
+    pcm: Pcm
+    /// The two channels for the MP3, if `pcm` has more.
+    stereo: Option<Pcm>
+}
+
+/// `.None` if `p` can be written as it is.
+priv fn version(p: Pcm, rate: u32, mix: bool, resamplers: [Resampler]) -> Option<Version> {
+    let surround = mix && p.channels.len() > 2 && p.channels.len() <= 8
+    if p.rate == rate {
+        if !surround { return .None }
+        return .Some(Version { pcm: p.clone(), stereo: .Some(downmix(p)) })
+    }
+    if surround {
+        let floats = at_rate(p, rate, resamplers)
+        let stereo = downmix_floats(floats, rate)
+        return .Some(Version { pcm: Pcm { rate, channels: [round_i16(c) for c in floats] }, stereo: .Some(stereo) })
+    }
+    // One channel's floats at a time: a long track has a lot of them.
+    let r = resampler(p.rate, rate, resamplers)
+    .Some(Version { pcm: Pcm { rate, channels: [round_i16(r.run(c)) for c in p.channels] }, stereo: .None })
+}
+
+priv fn convert(t: Track, data: [u8], package: Package, at: Places, c: Config, resamplers: [Resampler])
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Vorbis, CMemory, Lame }
+    fails { std.sys.IoError, std.sys.Nonzero, AudioError } {
+    let name = t.wem.name
+    let wem = data[t.wem.start..t.wem.start + t.wem.len]
+    let stem = "${at.processing}/${package.name}/$name"
+    if !c.cleanup { save("$stem.wem", wem_bytes(data, t.wem))? }
+    let pcm = try {
+        match t.header {
+            .Ok(h) => decode(wem, h)?
+            .Err(e) => fail e
+        }
+    } catch {
+        AudioError.NeedsVgmstream(_) => decode_outside(wem_bytes(data, t.wem), stem)?
+        _ => ?
+    }
+    if !c.cleanup { save("${at.output}/wav/${package.name}/$name.wav", encode_wav(pcm))? }
+    let one_rate = c.flac.encode && c.mp3.encode && c.flac.sample_rate == c.mp3.sample_rate
+    if c.flac.encode {
+        let v = version(pcm, c.flac.sample_rate, one_rate, resamplers)
+        let flac_path = "${at.output}/flac/${package.name}/$name.flac"
+        if one_rate {
+            // MP3 takes several times as long as FLAC, so a free core can do the FLAC meanwhile.
+            let _ = all {
+                write_flac(if v is .Some(x) { x.pcm } else { pcm }, c, flac_path)?
+                write_mp3(pcm, v, c, "${at.output}/mp3/${package.name}/$name.mp3")?
+            }
+        } else { write_flac(if v is .Some(x) { x.pcm } else { pcm }, c, flac_path)? }
+    }
+    if c.mp3.encode && !one_rate {
+        let v = version(pcm, c.mp3.sample_rate, true, resamplers)
+        write_mp3(pcm, v, c, "${at.output}/mp3/${package.name}/$name.mp3")?
+    }
+}
+
+priv fn write_flac(p: Pcm, c: Config, path: str) needs { std.sys.Fs } fails { std.sys.IoError, AudioError } {
+    save(path, encode_flac(p, c.flac.bit_depth)?)?
+}
+
+priv fn write_mp3(p: Pcm, v: Option<Version>, c: Config, path: str) needs { std.sys.Fs, Lame } fails { std.sys.IoError, AudioError } {
+    let bytes = match v {
+        .None => encode_mp3(p, c.mp3.bit_rate)?
+        .Some(x) => if x.stereo is .Some(two) { encode_mp3(two, c.mp3.bit_rate)? } else { encode_mp3(x.pcm, c.mp3.bit_rate)? }
+    }
+    save(path, bytes)?
+}
+
+priv fn explain(e: AudioError) -> str {
+    match e {
+        .Malformed => "the file is damaged or not a Wwise file"
+        .NeedsVgmstream(_) => "the codec isn't built in"
+        .BadOutput => "FLAC or MP3 can't hold this sample rate or channel count"
+        .Codec => "the audio library refused it"
+    }
+}
+
+priv fn attempt(t: Track, data: [u8], package: Package, at: Places, c: Config, resamplers: [Resampler]) -> Outcome
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Vorbis, CMemory, Lame } {
+    try {
+        convert(t, data, package, at, c, resamplers)?
+        .Done
+    } catch {
+        std.sys.IoError { path, .. } => if path == "vgmstream-cli" {
+            .Failed("its codec isn't built in, and vgmstream-cli isn't on PATH to decode it")
+        } else { .Failed("can't read or write $path") }
+        std.sys.Nonzero { .. } => .Failed("vgmstream-cli can't decode it")
+        e => .Failed(explain(e))
+    }
+}
+
+priv fn make_folders(at: Places, package: Package, c: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${at.processing}/${package.name}")?
+    if !c.cleanup { std.sys.Fs.make_dir_all("${at.output}/wav/${package.name}")? }
+    if c.flac.encode { std.sys.Fs.make_dir_all("${at.output}/flac/${package.name}")? }
+    if c.mp3.encode { std.sys.Fs.make_dir_all("${at.output}/mp3/${package.name}")? }
+}
+
+/// One resampler for each rate change the tracks need, built once and shared.
+priv fn build_resamplers(tracks: Vec<Track>, c: Config) -> Vec<Resampler> {
+    let out: Vec<Resampler> = []
+    let targets: Vec<u32> = []
+    if c.flac.encode { targets.push(c.flac.sample_rate) }
+    if c.mp3.encode && !targets.contains(c.mp3.sample_rate) { targets.push(c.mp3.sample_rate) }
+    for t in tracks {
+        let .Ok(h) = t.header else { continue }
+        for to in targets {
+            if h.rate != to && !out.view_of().any({ r => r.from == h.rate && r.to == to }) {
+                out.push(Resampler.new(h.rate, to))
+            }
+        }
+    }
+    out
+}
+
+/// Longest first, so that no long track is left running alone at the end.
+priv fn plan(packages: Vec<Package>, data: Vec<Vec<u8>>, mut warnings: Vec<str>) -> Vec<Track> {
+    let tracks: Vec<Track> = []
+    for i in 0..packages.len() {
+        let s = scan(data[i], packages[i].name)
+        if s.broken > 0 { warnings.push("${packages[i].path}: left out ${s.broken} files that are cut off or have no audio") }
+        for w in s.wems {
+            let header = try parse_header(data[i].view_of()[w.start..w.start + w.len])
+            let cost = if header is .Ok(h) { h.played() * 48000 / h.rate.to_u64() } else { w.len }
+            tracks.push(Track { package: i, wem: Wem { name: w.name.clone(), start: w.start, len: w.len }, header, cost })
+        }
+    }
+    tracks.sort_by { a, b => b.cost.cmp(a.cost) }
+    tracks
+}
+
+/// Converts everything under `root`. The answer is how many tracks failed.
+priv fn extract(root: str, c: Config) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, Vorbis, CMemory, Lame }
+    fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let at = places(root)
+    let packages: Vec<Package> = []
+    let input = std.path.join(root, "input")
+    if std.sys.Fs.exists(input)? { find_packages(input, mut packages)? }
+    if packages.len() == 0 {
+        std.sys.Stdio.write_out("There is nothing to decode in the input folder, please add something\n")?
+        return 0
+    }
+    separate_names(mut packages)
+    let data: Vec<Vec<u8>> = []
+    for p in packages {
+        data.push(std.sys.Fs.read(p.path)?)
+        make_folders(at, p, c)?
+    }
+    let warnings: Vec<str> = []
+    let tracks = plan(packages, data, mut warnings)
+    let resamplers = build_resamplers(tracks, c)
+    let outcomes = std.tasks.par_map_dynamic(tracks, 1) { t =>
+        attempt(t, data[t.package], packages[t.package], at, c, resamplers)
+    }
+    let failed: u64 = 0
+    for i in 0..tracks.len() {
+        if outcomes[i] is .Failed(why) {
+            failed += 1
+            warnings.push("${tracks[i].wem.name}: $why")
+        }
+    }
+    if c.cleanup {
+        std.sys.Fs.remove_tree(at.processing)?
+        std.sys.Fs.remove_tree("${at.output}/wav")?
+    }
+    for w in warnings { std.sys.Stdio.eprintln(w) }
+    let ms = (std.sys.Clock.now() - started) / 1_000_000
+    std.sys.Stdio.write_out("Converted ${tracks.len() - failed} of ${tracks.len()} tracks from ${packages.len()} packages\nelapsedTime: $ms\n")?
+    failed
+}
+
+const USAGE: str = "usage: pck_extractor [RESOURCES]\n\nConverts RESOURCES/input/**/*.pck to RESOURCES/output/{flac,mp3}/PACKAGE/, with the settings in\nRESOURCES/config.json. RESOURCES is ./resources unless you name another folder.\n"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Vorbis, CMemory, Lame } {
+        let args = std.os.args()
+        if args.len() > 1 || (args.len() == 1 && args[0].starts_with("-")) {
+            std.sys.Stdio.eprintln(USAGE)
+            return if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") { 0 } else { 2 }
+        }
+        let root: str = if args.len() == 1 { args[0].clone() } else { "resources" }
+        let settings = std.path.join(root, "config.json")
+        try {
+            let c = match parse_config(std.sys.Fs.read_text(settings)?) {
+                .Ok(c) => c
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("Error loading config file: $settings: $why")
+                    return 1
+                }
+            }
+            if extract(root, c)? == 0 { 0 } else { 1 }
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("pck_extractor: $path: $kind")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("Error loading config file: $settings isn't UTF-8 text")
+                1
+            }
+        }
+    }
+}

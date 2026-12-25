@@ -1,0 +1,52 @@
+/// Vorbis bit packing: least significant bit first.
+namespace pck_extractor
+
+@derive(Copy)
+pub struct BitReader {
+    priv at: u64 = 0
+    /// Set by a read past the end, which gives zeros.
+    pub overrun: bool = false
+}
+
+/// Reads `n` bits (at most 32) of `b`.
+pub fn BitReader.get(mut r: BitReader, b: [u8], n: u64) -> u32 requires n <= 32 {
+    let byte = r.at / 8
+    if r.at + n > b.len() * 8 {
+        r.overrun = true
+        return 0
+    }
+    let word: u64 = 0
+    for i in 0..5u64 {
+        if byte + i < b.len() { word |= b[byte + i].to_u64() << (i * 8) }
+    }
+    let v = (word >> (r.at % 8)) & ((1u64 << n) - 1)
+    r.at += n
+    v.to_u32()
+}
+
+pub fn BitReader.position(r: BitReader) -> u64 { r.at }
+
+pub struct BitWriter {
+    pub bytes: Vec<u8> = []
+    priv acc: u64 = 0
+    priv used: u64 = 0
+}
+
+pub fn BitWriter.put(mut w: BitWriter, n: u64, v: u32) requires n <= 32 {
+    w.acc |= (v.to_u64() & ((1u64 << n) - 1)) << w.used
+    w.used += n
+    while w.used >= 8 {
+        w.bytes.push(w.acc.to_u8())
+        w.acc >>= 8
+        w.used -= 8
+    }
+}
+
+/// Fills the last byte with zeros.
+pub fn BitWriter.finish(mut w: BitWriter) {
+    if w.used > 0 {
+        w.bytes.push(w.acc.to_u8())
+        w.acc = 0
+        w.used = 0
+    }
+}

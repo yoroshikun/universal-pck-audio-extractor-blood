@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.pck binary
+*.bin binary
+codebooks.blood linguist-generated -diff

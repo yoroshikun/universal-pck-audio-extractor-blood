@@ -1,0 +1,137 @@
+namespace pck_extractor
+
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    Pcm16
+    Ima
+    /// Bytes per channel in one block.
+    PtAdpcm(u64)
+    Vorbis
+    /// Left to `vgmstream-cli`.
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub struct Chunk {
+    pub at: u64
+    pub size: u64
+}
+
+/// What the chunks of a `.wem` say. Layouts follow vgmstream's `meta/wwise.c`.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub big: bool
+    pub tag: u32
+    pub codec: Codec
+    pub channels: u64
+    pub rate: u32
+    pub fmt: Chunk
+    pub data: Chunk
+    pub vorb: Option<Chunk>
+    pub meta: Option<Chunk>
+    pub extra_size: u64
+    pub frames: u64
+    pub looped: Option<Loop>
+}
+
+pub fn Header.played(h: Header) -> u64 { played_frames(h.frames, h.looped, h.rate) }
+
+priv const TAG_FMT: u32 = 0x666d7420
+priv const TAG_DATA: u32 = 0x64617461
+priv const TAG_VORB: u32 = 0x766f7262
+priv const TAG_SMPL: u32 = 0x736d706c
+priv const TAG_META: u32 = 0x6d657461
+priv const TAG_XMA2: u32 = 0x584d4132
+priv const TAG_WIIH: u32 = 0x57696948
+
+pub fn parse_header(b: [u8]) -> Header fails { AudioError } {
+    if b.len() < 12 { fail .Malformed }
+    let big = b[3] == 'X'
+    let fmt: Option<Chunk> = .None
+    let data: Option<Chunk> = .None
+    let vorb: Option<Chunk> = .None
+    let smpl: Option<Chunk> = .None
+    let meta: Option<Chunk> = .None
+    let foreign = false
+    let p: u64 = 12
+    while p + 8 <= b.len() {
+        let id = std.bytes.load_u32_be(b, p)
+        let c = Chunk { at: p + 8, size: read_u32(b, p + 4, big).to_u64() }
+        if c.at + c.size > b.len() { fail .Malformed }
+        if id == TAG_FMT { fmt = .Some(c) }
+        else if id == TAG_DATA { data = .Some(c) }
+        else if id == TAG_VORB { vorb = .Some(c) }
+        else if id == TAG_SMPL { smpl = .Some(c) }
+        else if id == TAG_META { meta = .Some(c) }
+        else if id == TAG_XMA2 || id == TAG_WIIH { foreign = true }
+        p = c.at + c.size
+    }
+    let .Some(data) = data else { fail .Malformed }
+    let .Some(fmt) = fmt else { fail .NeedsVgmstream(0) }
+    if fmt.size < 16 { fail .Malformed }
+    let tag = read_u16(b, fmt.at, big).to_u32()
+    let channels = read_u16(b, fmt.at + 2, big).to_u64()
+    let rate = read_u32(b, fmt.at + 4, big)
+    let block = read_u16(b, fmt.at + 12, big).to_u64()
+    let bits = read_u16(b, fmt.at + 14, big)
+    let extra_size = if fmt.size >= 18 { read_u16(b, fmt.at + 16, big).to_u64() } else { 0 }
+    // vgmstream's limits.
+    if channels == 0 || rate < 300 || rate > 192000 { fail .Malformed }
+
+    let codec: Codec = .Other
+    let frames: u64 = 0
+    if foreign || channels > 8 {
+        codec = .Other
+    } else if (tag == 0x0001 || tag == 0xfffe) && bits == 16 {
+        // CD Projekt hides Ogg Opus behind a PCM header.
+        if data.size < 4 || !b[data.at..data.at + 4].eq(b"OggS") {
+            codec = .Pcm16
+            frames = data.size / (2 * channels)
+        }
+    } else if bits == 4 && (tag == 0x8311 || tag == 0x0002) && block == 0x104 * channels {
+        codec = .PtAdpcm(0x104)
+    } else if bits == 4 && tag == 0x8311 && block == 0x24 * channels {
+        codec = .PtAdpcm(0x24)
+    } else if bits == 4 && (tag == 0x0002 || tag == 0x0069) && block == 0x24 * channels
+        && (fmt.size == 0x18 || fmt.size == 0x28) {
+        codec = .Ima
+        frames = data.size / block * 64
+        let rest = data.size % block
+        if rest > 4 * channels { frames += (rest - 4 * channels) * 2 / channels }
+    } else if tag == 0xffff && bits == 0 && block == 0 {
+        let extra = if vorb is .Some(v) { v } else { Chunk { at: fmt.at + 24, size: extra_size } }
+        if extra.at + 4 > b.len() { fail .Malformed }
+        codec = .Vorbis
+        frames = read_u32(b, extra.at, big).to_u64()
+        // A packet has at least one byte and gives at most 4096 samples.
+        if frames > (data.size + 1) * 4096 { fail .Malformed }
+    }
+    if codec is .PtAdpcm(size) { frames = data.size / (channels * size) * (2 + (size - 5) * 2) }
+
+    let looped: Option<Loop> = .None
+    if smpl is .Some(s) && s.size >= 0x34 {
+        let start = read_u32(b, s.at + 0x2c, big).to_u64()
+        let end = read_u32(b, s.at + 0x30, big).to_u64() + 1
+        let plain = read_u32(b, s.at + 0x1c, big) == 1 && read_u32(b, s.at + 0x28, big) == 0
+        if plain && start < end && end <= frames { looped = .Some(Loop { start, end }) }
+    }
+    Header { big, tag, codec, channels, rate, fmt, data, vorb, meta, extra_size, frames, looped }
+}
+
+/// Decodes a whole `.wem`, loops played out.
+pub fn decode(b: [u8], h: Header) -> Pcm needs { Vorbis, CMemory } fails { AudioError } {
+    match h.codec {
+        .Pcm16 => play(decode_pcm16(b, h), h)
+        .Ima => play(decode_ima(b, h), h)
+        .PtAdpcm(size) => play(decode_ptadpcm(b, h, size), h)
+        .Vorbis => play(decode_vorbis(b, h)?, h)
+        .Other => fail .NeedsVgmstream(h.tag)
+    }
+}
+
+priv fn play(move channels: Vec<Vec<i16>>, h: Header) -> Pcm {
+    let .Some(l) = h.looped else { return Pcm { rate: h.rate, channels } }
+    let out: Vec<Vec<i16>> = []
+    for c in channels { out.push(play_loop_i16(c, l, h.rate)) }
+    Pcm { rate: h.rate, channels: out }
+}

@@ -1,0 +1,105 @@
+namespace pck_extractor
+
+/// One RIFF/RIFX file inside a package. `bytes[start..start + len]` is the file; its RIFF size
+/// field may be wrong, and `wem_bytes` corrects it.
+pub struct Wem {
+    pub name: str
+    pub start: u64
+    pub len: u64
+}
+
+pub struct Scan {
+    pub wems: Vec<Wem>
+    /// Files left out because they have no audio data, or run past the end of the package.
+    pub broken: u64
+}
+
+@inline
+pub fn read_u16(b: [u8], at: u64, big: bool) -> u16 {
+    if big { std.bytes.load_u16_be(b, at) } else { std.bytes.load_u16_le(b, at) }
+}
+
+@inline
+pub fn read_u32(b: [u8], at: u64, big: bool) -> u32 {
+    if big { std.bytes.load_u32_be(b, at) } else { std.bytes.load_u32_le(b, at) }
+}
+
+priv fn tag_at(b: [u8], at: u64, tag: [u8]) -> bool {
+    at + 4 <= b.len() && b[at..at + 4].eq(tag)
+}
+
+/// A marker name as a file name: the text up to the first NUL. Characters that would name another
+/// folder, or that a file name can't hold on every system, become `_`.
+pub fn marker_name(raw: [u8]) -> str {
+    let end = std.bytes.find_byte(raw, 0, raw.len(), 0)
+    let clean: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in raw[0..end] {
+        let bad = c < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"'
+            || c == '<' || c == '>' || c == '|'
+        clean.push_byte(if bad { '_' } else { c })
+    }
+    std.text.from_utf8_lossy(clean)
+}
+
+/// Finds every wave file the way `wavescan.bms` does: look for `WAVE`, check for `RIFF` or `RIFX`
+/// eight bytes before it, then walk the chunks to `data` for the real size. Each `WAVE` counts
+/// towards the number in the name, even one that belongs to no file.
+///
+/// The script never leaves big-endian mode once it has seen a `RIFX`, and stops at a file that is cut
+/// off; here each file has its own byte order, and the search goes on.
+pub fn scan(b: [u8], base: str) -> Scan {
+    let wems: Vec<Wem> = []
+    let at: u64 = 0
+    let count: u64 = 0
+    let broken: u64 = 0
+    while at < b.len() {
+        let hit = std.bytes.find(b, at, b.len(), b"WAVE")
+        if hit >= b.len() { break }
+        count += 1
+        if hit < 8 || !(tag_at(b, hit - 8, b"RIFF") || tag_at(b, hit - 8, b"RIFX")) {
+            at = hit + 4
+            continue
+        }
+        let start = hit - 8
+        let big = b[start + 3] == 'X'
+        let name = "${base}_${count}"
+        let p = start + 12
+        let total: u64 = 0
+        while p + 8 <= b.len() {
+            let size = read_u32(b, p + 4, big).to_u64()
+            if tag_at(b, p, b"data") {
+                total = p + 8 + size - start
+                break
+            }
+            if tag_at(b, p, b"LIST") && p + 24 <= b.len() {
+                // LIST: "adtl", "labl", label size, marker id, text.
+                let text = read_u32(b, p + 16, big).to_u64()
+                if text > 4 && p + 20 + text <= b.len() {
+                    let marker = marker_name(b[p + 24..p + 20 + text])
+                    name.push("~")
+                    name.push(marker)
+                }
+            }
+            p += 8 + size
+        }
+        if total == 0 || start + total > b.len() {
+            broken += 1
+            at = hit + 4
+            continue
+        }
+        wems.push(Wem { name, start, len: total })
+        at = start + total
+    }
+    Scan { wems, broken }
+}
+
+/// The file as `wavescan.bms` writes it, with the right RIFF size.
+pub fn wem_bytes(b: [u8], w: Wem) -> Vec<u8> {
+    let out: Vec<u8> = b[w.start..w.start + w.len].to_vec()
+    let size = (w.len - 8).to_u32()
+    for i in 0..4u32 {
+        let shift = if out[3] == 'X' { 24 - i * 8 } else { i * 8 }
+        out[4 + i.to_u64()] = (size >> shift).to_u8()
+    }
+    out
+}

@@ -1,0 +1,45 @@
+namespace pck_extractor
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct FlacConfig {
+    pub encode: bool = true
+    pub sample_rate: u32 = 44100
+    pub bit_depth: u32 = 16
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Mp3Config {
+    pub encode: bool = true
+    pub sample_rate: u32 = 44100
+    pub bit_rate: u32 = 320
+}
+
+/// `resources/config.json`, in the original program's format.
+@derive(std.Json, Eq, Show)
+pub struct Config {
+    pub cleanup: bool = true
+    pub flac: FlacConfig = FlacConfig {}
+    pub mp3: Mp3Config = Mp3Config {}
+    pub bms_script: str = "wavescan.bms"
+}
+
+/// Reads the settings, or says what is wrong with them.
+pub fn parse_config(text: str) -> Result<Config, str> {
+    let .Ok(c) = try std.json.decode<Config>(text) else { return .Err("it isn't valid settings JSON") }
+    if c.bms_script != "wavescan.bms" {
+        return .Err("bms_script: only wavescan.bms is built in")
+    }
+    if c.flac.encode {
+        let r = c.flac.sample_rate
+        if r == 0 || r > 655350 { return .Err("flac.sample_rate must be from 1 to 655350") }
+        if c.flac.bit_depth != 16 && c.flac.bit_depth != 32 { return .Err("flac.bit_depth must be 16 or 32") }
+    }
+    if c.mp3.encode {
+        let rates: Vec<u32> = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000]
+        if !rates.contains(c.mp3.sample_rate) {
+            return .Err("mp3.sample_rate must be a rate MP3 has, such as 44100 or 48000")
+        }
+        if c.mp3.bit_rate < 8 || c.mp3.bit_rate > 320 { return .Err("mp3.bit_rate must be from 8 to 320") }
+    }
+    .Ok(c)
+}

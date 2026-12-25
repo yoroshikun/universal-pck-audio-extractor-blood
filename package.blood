@@ -1,0 +1,13 @@
+Package {
+    name: "pck_extractor"
+    version: "0.1.0"
+    entry: "pck_extractor.main"
+    deps: [Dep { name: "flac", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["lame_*", "vorbis_*", "malloc", "free", "memcpy"]
+        macos: Link {
+            libs: ["mp3lame", "vorbis", "ogg"]
+            lib_dirs: ["vendor/lib"]
+        }
+    }
+}

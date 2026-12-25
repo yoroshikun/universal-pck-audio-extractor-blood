@@ -1,0 +1,17 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/pck_extractor
+
+/build/
+/vendor/
+/resources/processing/
+/resources/output/
+/resources/input/*
+!/resources/input/.gitkeep
+__pycache__/

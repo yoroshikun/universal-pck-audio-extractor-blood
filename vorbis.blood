@@ -1,0 +1,257 @@
+/// Wwise Vorbis on top of libvorbis.
+namespace pck_extractor
+
+/// libvorbis. Its structs are blocks of words here: only the library looks inside, and each lives in
+/// a `Vec` of its own because the library keeps pointers between them.
+pub shareable extern service Vorbis {
+    fn info_init(@ptr mut vi: [u64]) -> () = "vorbis_info_init"
+    fn info_clear(@ptr mut vi: [u64]) -> () = "vorbis_info_clear"
+    fn comment_init(@ptr mut vc: [u64]) -> () = "vorbis_comment_init"
+    fn comment_clear(@ptr mut vc: [u64]) -> () = "vorbis_comment_clear"
+    fn header_in(@ptr mut vi: [u64], @ptr mut vc: [u64], @ptr mut op: [u64]) -> i32 = "vorbis_synthesis_headerin"
+    fn synthesis_init(@ptr mut vd: [u64], @ptr mut vi: [u64]) -> i32 = "vorbis_synthesis_init"
+    fn block_init(@ptr mut vd: [u64], @ptr mut vb: [u64]) -> i32 = "vorbis_block_init"
+    fn synthesis(@ptr mut vb: [u64], @ptr mut op: [u64]) -> i32 = "vorbis_synthesis"
+    fn block_in(@ptr mut vd: [u64], @ptr mut vb: [u64]) -> i32 = "vorbis_synthesis_blockin"
+    fn pcm_out(@ptr mut vd: [u64], @ptr mut pcm: [u64]) -> i32 = "vorbis_synthesis_pcmout"
+    fn read(@ptr mut vd: [u64], samples: i32) -> i32 = "vorbis_synthesis_read"
+    fn block_clear(@ptr mut vb: [u64]) -> i32 = "vorbis_block_clear"
+    fn dsp_clear(@ptr mut vd: [u64]) -> () = "vorbis_dsp_clear"
+}
+
+/// C memory, for the packet libvorbis reads and the samples it lends out. Addresses are plain
+/// numbers: nothing here follows one except `memcpy`.
+pub shareable extern service CMemory {
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn free(p: u64) -> () = "free"
+    fn fill(p: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
+    fn load_words(@ptr mut dst: [u64], src: u64, n: u64) -> u64 = "memcpy"
+    fn load_floats(@ptr mut dst: [f32], src: u64, n: u64) -> u64 = "memcpy"
+}
+
+/// The largest packet accepted, as in vgmstream.
+priv const MAX_PACKET: u64 = 0x8000
+
+priv struct Decoder {
+    /// vorbis_info, vorbis_comment, vorbis_dsp_state, vorbis_block, ogg_packet, float **.
+    vi: Vec<u64>
+    vc: Vec<u64>
+    vd: Vec<u64>
+    vb: Vec<u64>
+    op: Vec<u64>
+    pcm: Vec<u64>
+    packet: u64
+    /// The dsp state and the block are set up.
+    ready: bool
+}
+
+priv fn open_decoder() -> Decoder needs { Vorbis, CMemory } fails { AudioError } {
+    let d = Decoder {
+        vi: Vec.filled(16, 0), vc: Vec.filled(16, 0), vd: Vec.filled(32, 0), vb: Vec.filled(48, 0),
+        op: Vec.filled(8, 0), pcm: Vec.filled(1, 0), packet: CMemory.malloc(MAX_PACKET + 16), ready: false,
+    }
+    if d.packet == 0 { fail .Codec }
+    d.op[0] = d.packet
+    Vorbis.info_init(mut d.vi)
+    Vorbis.comment_init(mut d.vc)
+    d
+}
+
+priv fn close_decoder(mut d: Decoder) needs { Vorbis, CMemory } {
+    if d.ready {
+        let _ = Vorbis.block_clear(mut d.vb)
+        Vorbis.dsp_clear(mut d.vd)
+    }
+    Vorbis.comment_clear(mut d.vc)
+    Vorbis.info_clear(mut d.vi)
+    CMemory.free(d.packet)
+}
+
+priv fn set_packet(mut d: Decoder, b: [u8]) needs { CMemory } fails { AudioError } {
+    if b.len() == 0 || b.len() > MAX_PACKET + 16 { fail .Malformed }
+    let _ = CMemory.fill(d.packet, b, b.len())
+    d.op[1] = b.len()
+}
+
+priv fn header(mut d: Decoder, b: [u8]) needs { Vorbis, CMemory } fails { AudioError } {
+    set_packet(mut d, b)?
+    // b_o_s: libvorbis wants it on the first header and ignores it on the others.
+    d.op[2] = 1
+    if Vorbis.header_in(mut d.vi, mut d.vc, mut d.op) != 0 { fail .Malformed }
+}
+
+/// How one file stores its packets. The layouts are the ones vgmstream's `wwise.c` tells apart.
+@derive(Copy)
+priv struct Layout {
+    kind: SetupKind
+    /// Bytes before each packet: its size, and in older files a position.
+    prefix: u64
+    trimmed: bool
+    setup: u64
+    audio: u64
+    end: u64
+    small_exp: u8
+    big_exp: u8
+}
+
+@derive(Copy)
+priv struct Packet {
+    at: u64
+    size: u64
+}
+
+/// The packet at `at`, or `.None` at the end of the data.
+priv fn packet_at(b: [u8], l: Layout, at: u64, big: bool) -> Option<Packet> {
+    if at + l.prefix > l.end { return .None }
+    let size = if l.prefix == 8 { read_u32(b, at, big).to_u64() } else { read_u16(b, at, big).to_u64() }
+    if size == 0 || size > MAX_PACKET || at + l.prefix + size > l.end { return .None }
+    .Some(Packet { at: at + l.prefix, size })
+}
+
+priv fn find_layout(b: [u8], h: Header) -> Layout fails { AudioError } {
+    let extra = if h.vorb is .Some(v) { v } else { Chunk { at: h.fmt.at + 24, size: h.extra_size } }
+    if extra.at + extra.size > b.len() || extra.size < 0x28 { fail .Malformed }
+    let modern = extra.size == 0x30 || extra.size == 0x2a
+    let offsets = extra.at + (if modern { 0x10u64 } else { 0x18u64 })
+    let seek = read_u32(b, offsets, h.big).to_u64()
+    let audio = read_u32(b, offsets + 4, h.big).to_u64()
+    let setup = h.data.at + seek
+    let exps = extra.at + (if modern { 0x28u64 } else { 0x30u64 })
+    if setup + 16 > b.len() || h.data.at + audio > b.len() { fail .Malformed }
+    let l = Layout {
+        kind: .Aotuv, prefix: 2, trimmed: true, setup, audio: h.data.at + audio,
+        end: h.data.at + h.data.size, small_exp: 0, big_exp: 0,
+    }
+    if extra.size == 0x28 || extra.size == 0x2c {
+        l.kind = .Triad
+        l.prefix = 8
+        l.trimmed = false
+        return l
+    }
+    if exps + 2 > b.len() { fail .Malformed }
+    l.small_exp = b[exps]
+    l.big_exp = b[exps + 1]
+    if extra.size == 0x34 || extra.size == 0x32 {
+        l.kind = .Standard
+        l.prefix = 6
+        l.trimmed = false
+        if extra.size == 0x34 {
+            if b[setup + 7..setup + 10].eq(b"BCV") { l.kind = .Full }
+            else if read_u16(b, setup, h.big) > 0x200 { l.kind = .Inline }
+        }
+        return l
+    }
+    if extra.size == 0x2a { l.kind = .Standard }
+    else if extra.size != 0x30 { fail .Malformed }
+    // Both block sizes the same: packets are stored whole.
+    if l.small_exp == l.big_exp { l.trimmed = false }
+    if extra.size == 0x30 && h.meta is .Some(m) && m.size >= 8 {
+        l.setup += read_u32(b, m.at + 4, h.big).to_u64()
+        if l.setup + 2 > b.len() { fail .Malformed }
+    }
+    l
+}
+
+/// Feeds libvorbis its three headers and readies it for audio.
+priv fn start(mut d: Decoder, b: [u8], h: Header, l: Layout, mut modes: Modes) needs { Vorbis, CMemory } fails { AudioError } {
+    if l.kind == .Triad {
+        let at = l.setup
+        for _ in 0..3 {
+            let .Some(p) = packet_at(b, l, at, h.big) else { fail .Malformed }
+            header(mut d, b[p.at..p.at + p.size])?
+            at = p.at + p.size
+        }
+    } else {
+        let .Some(p) = packet_at(b, l, l.setup, h.big) else { fail .Malformed }
+        let setup = build_setup(b[p.at..p.at + p.size], l.kind, h.channels.to_u32(), mut modes)?
+        header(mut d, build_identification(h.channels.to_u8(), h.rate, l.small_exp, l.big_exp))?
+        header(mut d, COMMENT_HEADER)?
+        header(mut d, setup)?
+    }
+    d.op[2] = 0
+    // vorbis_info.channels, an int after another int.
+    if (d.vi[0] >> 32) != h.channels { fail .Malformed }
+    if Vorbis.synthesis_init(mut d.vd, mut d.vi) != 0 { fail .Codec }
+    if Vorbis.block_init(mut d.vd, mut d.vb) != 0 {
+        Vorbis.dsp_clear(mut d.vd)
+        fail .Codec
+    }
+    d.ready = true
+}
+
+/// Where decoded samples go.
+priv struct Output {
+    channels: Vec<Vec<i16>>
+    filled: u64
+    scratch: Vec<f32>
+}
+
+/// Takes what libvorbis has decoded, up to `frames` in all.
+priv fn drain(mut d: Decoder, mut o: Output, channels: u64, frames: u64) needs { Vorbis, CMemory } {
+    let ready = Vorbis.pcm_out(mut d.vd, mut d.pcm)
+    if ready <= 0 { return }
+    let n = std.num.min<u64>(ready.to_u64(), frames - o.filled)
+    let planes: [u64; 8] = [0; 8]
+    let _ = CMemory.load_words(mut planes, d.pcm[0], channels * 8)
+    if o.scratch.len() < n { o.scratch = Vec.filled(n, 0.0) }
+    for ch in 0..channels {
+        // Wwise's channels are in WAV order already, unlike other Vorbis files.
+        let plane = planes[ch]
+        let _ = CMemory.load_floats(mut o.scratch.slice_mut(0, n), plane, n * 4)
+        to_i16(o.scratch.view_of()[0..n], mut o.channels[ch].slice_mut(o.filled, o.filled + n))
+    }
+    o.filled += n
+    let _ = Vorbis.read(mut d.vd, ready)
+}
+
+priv fn to_i16(src: [f32], mut dst: [i16]) requires src.len() == dst.len() {
+    for i in 0..src.len() { dst[i] = float_to_i16(src[i]) }
+}
+
+priv fn run(mut d: Decoder, b: [u8], h: Header, l: Layout, modes: Modes, mut o: Output) needs { Vorbis, CMemory } fails { AudioError } {
+    let at = l.audio
+    let previous_long = false
+    let whole: Vec<u8> = Vec.with_capacity(MAX_PACKET)
+    while o.filled < h.frames {
+        // Running out early leaves silence, as in vgmstream.
+        let .Some(p) = packet_at(b, l, at, h.big) else { return }
+        at = p.at + p.size
+        if l.trimmed {
+            let next: Option<u8> = if at + l.prefix < l.end { .Some(b[at + l.prefix]) } else { .None }
+            rebuild_packet(b[p.at..at], next, modes, mut previous_long, mut whole)?
+            set_packet(mut d, whole)?
+        } else {
+            set_packet(mut d, b[p.at..at])?
+        }
+        let rc = Vorbis.synthesis(mut d.vb, mut d.op)
+        // OV_ENOTAUDIO: skipped, as in vgmstream.
+        if rc == -135 { continue }
+        if rc != 0 || Vorbis.block_in(mut d.vd, mut d.vb) != 0 { return }
+        d.op[5] += 1
+        drain(mut d, mut o, h.channels, h.frames)
+    }
+}
+
+priv fn decode_with(b: [u8], h: Header, l: Layout) -> Vec<Vec<i16>> needs { Vorbis, CMemory } fails { AudioError } {
+    let d = open_decoder()?
+    defer close_decoder(mut d)
+    let modes = Modes {}
+    start(mut d, b, h, l, mut modes)?
+    let o = Output { channels: [], filled: 0, scratch: [] }
+    for _ in 0..h.channels { o.channels.push(Vec.filled(h.frames, 0)) }
+    run(mut d, b, h, l, modes, mut o)?
+    o.channels
+}
+
+priv fn decode_vorbis(b: [u8], h: Header) -> Vec<Vec<i16>> needs { Vorbis, CMemory } fails { AudioError } {
+    let l = find_layout(b, h)?
+    if l.kind != .Aotuv { return decode_with(b, h, l)? }
+    // Nothing says which table a file uses, but libvorbis or the size check refuses the wrong one.
+    try { decode_with(b, h, l)? } catch {
+        AudioError.Malformed => {
+            l.kind = .Standard
+            decode_with(b, h, l)?
+        }
+        _ => ?
+    }
+}

@@ -1,0 +1,193 @@
+/// A port of the float polyphase resampler in FFmpeg's libswresample (`resample.c`,
+/// `resample_template.c`; LGPL-2.1-or-later) with FFmpeg's default settings: 32 taps, Kaiser window
+/// with beta 9, cutoff 0.97, exact phases. It uses floats even between 16-bit files. Additions
+/// are in the order of FFmpeg's ARM code, so that the rounding is the same.
+namespace pck_extractor
+
+pub struct Resampler {
+    pub from: u32
+    pub to: u32
+    priv phases: u64
+    priv taps: u64
+    /// `taps`, rounded up to a multiple of 8. The extra coefficients are zero.
+    priv stride: u64
+    priv bank: Vec<f32>
+    /// Each output sample moves `whole + part / src_step` phases.
+    priv src_step: u64
+    priv whole: u64
+    priv part: u64
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    loop (x: u64 = a, y: u64 = b) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+}
+
+/// The modified Bessel function of order zero, by its power series.
+priv fn bessel_i0(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    let q = x * x / 4.0
+    let k: f64 = 1.0
+    while term > sum * 1.0e-18 {
+        term = term * q / (k * k)
+        sum += term
+        k += 1.0
+    }
+    sum
+}
+
+pub fn Resampler.new(from: u32, to: u32) -> Resampler requires from > 0 && to > 0 {
+    let ratio = to.to_f64() * 0.97 / from.to_f64()
+    let factor = std.f64.min(ratio, 1.0)
+    let taps = (std.f64.ceil(32.0 / factor).to_u64() + 1) & ~1u64
+    let exact = to.to_u64() / gcd(to.to_u64(), from.to_u64())
+    let phases: u64 = if exact <= 1024 { exact } else { 1024 }
+    let stride = (taps + 7) & ~7u64
+    let bank: Vec<f32> = Vec.filled((phases + 1) * stride, 0.0)
+    let center = ((taps - 1) / 2).to_f64()
+    let odd_center = (taps - 1) / 2 % 2 == 1
+    let rows = if phases % 2 == 1 { phases } else { phases / 2 + 1 }
+    let norm: f64 = 0.0
+    let row: Vec<f64> = Vec.filled(taps, 0.0)
+    for ph in 0..rows {
+        let shift = ph.to_f64() / phases.to_f64()
+        let s = std.f64.sin(std.f64.PI * ph.to_f64() / phases.to_f64())
+        if !odd_center { s = -s }
+        for i in 0..taps {
+            let x = std.f64.PI * (i.to_f64() - center - shift) * factor
+            let y = if x == 0.0 { 1.0 } else if factor == 1.0 { s / x } else { std.f64.sin(x) / x }
+            let w = 2.0 * x / (factor * taps.to_f64() * std.f64.PI)
+            y *= bessel_i0(9.0 * std.f64.max(1.0 - w * w, 0.0).sqrt())
+            row[i] = y
+            s = -s
+            if ph == 0 { norm += y }
+        }
+        for i in 0..taps { bank[ph * stride + i] = (row[i] / norm).to_f32() }
+        if phases % 2 == 0 {
+            for i in 0..taps { bank[(phases - ph) * stride + taps - 1 - i] = bank[ph * stride + i] }
+        }
+    }
+    let up = to.to_u64()
+    let down = from.to_u64() * phases
+    let g = gcd(up, down)
+    let src_step = up / g
+    let dst_step = down / g
+    Resampler {
+        from, to, phases, taps, stride, bank,
+        src_step, whole: dst_step / src_step, part: dst_step % src_step,
+    }
+}
+
+/// The input with FFmpeg's edges, `len` samples of it, then zeros for the filter to read into.
+priv struct Padded {
+    samples: Vec<f32>
+    len: u64
+}
+
+/// `src` mirrored before the first sample and reflected after the last. `.None` if it is too short
+/// for FFmpeg to give any output.
+priv fn Resampler.pad(r: Resampler, src: [i16]) -> Option<Padded> {
+    let taps = r.taps
+    let n = src.len()
+    let lead = (taps - 1) / 2
+    let x: Vec<f32> = Vec.filled(lead + n + taps + 8, 0.0)
+    lay(src, mut x.slice_mut(lead, lead + n))
+    let len = lead + n
+    let short = n < taps + 1
+    // Normally the mirror comes first, and what gets reflected is what the filter can't use without
+    // more input. An input too short to start on is reflected first, and then mirrored.
+    if !short { mirror(mut x, lead) }
+    let left = if short { n } else { len - r.stop(len) }
+    let extra = (std.num.min<u64>(left, taps) + 1) / 2
+    for j in 0..extra { x[len + j] = x[len - 1 - j] }
+    len += extra
+    if short {
+        if n + extra < taps + 1 { return .None }
+        mirror(mut x, lead)
+    }
+    .Some(Padded { samples: x, len })
+}
+
+priv const SCALE: f32 = 1.0 / 32768.0
+
+priv fn mirror(mut x: Vec<f32>, lead: u64) {
+    for i in 0..lead { x[i] = x[2 * lead - i] }
+}
+
+priv fn lay(src: [i16], mut dst: [f32]) requires src.len() == dst.len() {
+    for i in 0..src.len() { dst[i] = src[i].to_f32() * SCALE }
+}
+
+/// How many outputs `len` padded samples give.
+priv fn Resampler.count(r: Resampler, len: u64) -> u64 {
+    if len < r.taps { return 0 }
+    let span = (len - r.taps + 1) * r.phases * r.src_step
+    let step = r.whole * r.src_step + r.part
+    (span + step - 1) / step
+}
+
+/// Where the filter stands after all of those.
+priv fn Resampler.stop(r: Resampler, len: u64) -> u64 {
+    let step = r.whole * r.src_step + r.part
+    let at = r.count(len) * step / r.src_step / r.phases
+    std.num.min<u64>(at, len)
+}
+
+priv fn Resampler.filter(r: Resampler, x: [f32], mut out: [f32]) {
+    let bank = r.bank.view_of()
+    let whole_vectors = r.taps & ~7u64
+    let at: u64 = 0
+    let phase: u64 = 0
+    let part: u64 = 0
+    for o in mut out {
+        let sum = std.simd.f32x4.splat(0.0)
+        let row = phase * r.stride
+        let k: u64 = 0
+        while k < whole_vectors {
+            sum = std.simd.f32x4.fma(std.simd.f32x4.load_slice(x, at + k), std.simd.f32x4.load_slice(bank, row + k), sum)
+            k += 4
+        }
+        let s = std.simd.f32x4.to_array(sum)
+        let v = (s[0] + s[1]) + (s[2] + s[3])
+        while k < r.taps {
+            v = std.f32.fma(x[at + k], bank[row + k], v)
+            k += 1
+        }
+        o = v
+        phase += r.whole
+        part += r.part
+        if part >= r.src_step {
+            part -= r.src_step
+            phase += 1
+        }
+        while phase >= r.phases {
+            phase -= r.phases
+            at += 1
+        }
+    }
+}
+
+pub fn Resampler.run(r: Resampler, src: [i16]) -> Vec<f32> {
+    let .Some(x) = r.pad(src) else { return [] }
+    let n = r.count(x.len)
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    r.filter(x.samples, mut out.slice_mut(0, n))
+    out
+}
+
+/// To 16 bits as FFmpeg's ARM code does it: to 32 bits first, then rounded.
+pub fn round_i16(src: [f32]) -> Vec<i16> {
+    let out: Vec<i16> = Vec.filled(src.len(), 0)
+    round_into(src, mut out.slice_mut(0, src.len()))
+    out
+}
+
+priv fn round_into(src: [f32], mut dst: [i16]) requires src.len() == dst.len() {
+    for i in 0..src.len() {
+        let v = std.f32.min(std.f32.max(src[i] * 2147483648.0, -2147483648.0), 2147483520.0).to_i32()
+        dst[i] = std.num.min<i32>(((v >> 15) + 1) >> 1, 32767).to_i16()
+    }
+}

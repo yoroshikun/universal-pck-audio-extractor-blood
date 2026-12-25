@@ -1,0 +1,134 @@
+namespace pck_extractor
+
+@repr(transparent)
+@derive(Copy)
+pub struct LameHandle { priv raw: u64 }
+
+pub shareable extern service Lame {
+    fn init() -> Option<LameHandle> = "lame_init"
+    fn close(h: LameHandle) -> i32 = "lame_close"
+    fn set_channels(h: LameHandle, n: i32) -> i32 = "lame_set_num_channels"
+    fn set_mode(h: LameHandle, mode: i32) -> i32 = "lame_set_mode"
+    fn set_in_rate(h: LameHandle, rate: i32) -> i32 = "lame_set_in_samplerate"
+    fn set_out_rate(h: LameHandle, rate: i32) -> i32 = "lame_set_out_samplerate"
+    fn set_bit_rate(h: LameHandle, kbps: i32) -> i32 = "lame_set_brate"
+    fn set_tag(h: LameHandle, on: i32) -> i32 = "lame_set_bWriteVbrTag"
+    fn init_params(h: LameHandle) -> i32 = "lame_init_params"
+    fn encode(h: LameHandle, @ptr l: [i16], @ptr r: [i16], n: i32, @ptr mut out: [u8], cap: i32) -> i32 = "lame_encode_buffer"
+    fn flush(h: LameHandle, @ptr mut out: [u8], cap: i32) -> i32 = "lame_encode_flush"
+    fn tag_frame(h: LameHandle, @ptr mut out: [u8], cap: u64) -> u64 = "lame_get_lametag_frame"
+}
+
+/// Samples handed to LAME at a time.
+priv const MP3_STEP: u64 = 1152 * 8
+/// LAME's own bound on the output for one step or a flush: 1.25 * samples + 7200.
+priv const MP3_ROOM: u64 = MP3_STEP * 5 / 4 + 7200
+
+priv fn append(mut out: Vec<u8>, buf: Vec<u8>, n: i32) fails { AudioError } {
+    if n < 0 { fail .Codec }
+    out.push_bytes(buf.view_of()[0..n.to_u64()])
+}
+
+/// A constant bit rate MP3 with LAME's defaults, the way FFmpeg asks for one. The first frame holds
+/// the length and encoder delay, so that players can skip the padding.
+pub fn encode_mp3(p: Pcm, kbps: u32) -> Vec<u8> needs { Lame } fails { AudioError } {
+    let ch = p.channels.len()
+    if ch == 0 || ch > 2 { fail .BadOutput }
+    let .Some(h) = Lame.init() else { fail .Codec }
+    defer close_lame(h)
+    let ok = Lame.set_channels(h, ch.to_i32()) == 0
+        && Lame.set_mode(h, if ch == 2 { 1 } else { 3 }) == 0
+        && Lame.set_in_rate(h, p.rate.to_i32()) == 0
+        && Lame.set_out_rate(h, p.rate.to_i32()) == 0
+        && Lame.set_bit_rate(h, kbps.to_i32()) == 0
+        && Lame.set_tag(h, 1) == 0
+        && Lame.init_params(h) >= 0
+    if !ok { fail .BadOutput }
+
+    let left = p.channels[0].view_of()
+    let right = p.channels[ch - 1].view_of()
+    let out: Vec<u8> = Vec.with_capacity(p.frames() * kbps.to_u64() * 125 / p.rate.to_u64() + 8192)
+    let buf: Vec<u8> = Vec.filled(MP3_ROOM, 0)
+    let at: u64 = 0
+    while at < left.len() {
+        let end = std.num.min<u64>(at + MP3_STEP, left.len())
+        let n = Lame.encode(h, left[at..end], right[at..end], (end - at).to_i32(), mut buf, MP3_ROOM.to_i32())
+        append(mut out, buf, n)?
+        at = end
+    }
+    append(mut out, buf, Lame.flush(h, mut buf, MP3_ROOM.to_i32()))?
+    // LAME left an empty first frame for this.
+    let tag = Lame.tag_frame(h, mut buf, MP3_ROOM)
+    if tag > 0 && tag <= MP3_ROOM && tag <= out.len() {
+        for i in 0..tag { out[i] = buf[i] }
+    }
+    out
+}
+
+priv fn close_lame(h: LameHandle) needs { Lame } { let _ = Lame.close(h) }
+
+/// FFmpeg's stereo downmix for WAV files that don't name their speakers: each channel's share of the
+/// left and the right side, before scaling so that no side adds up to more than 1.
+priv fn mix_shares(channels: u64) -> Vec<(f64, f64)> {
+    let h: f64 = 0.7071067811865476
+    match channels {
+        3 => [(1.0, 0.0), (0.0, 1.0), (0.0, 0.0)]
+        4 => [(1.0, 0.0), (0.0, 1.0), (h, h), (0.5, 0.5)]
+        5 => [(1.0, 0.0), (0.0, 1.0), (h, h), (h, 0.0), (0.0, h)]
+        6 => [(1.0, 0.0), (0.0, 1.0), (h, h), (0.0, 0.0), (h, 0.0), (0.0, h)]
+        7 => [(1.0, 0.0), (0.0, 1.0), (h, h), (0.0, 0.0), (0.5, 0.5), (h, 0.0), (0.0, h)]
+        _ => [(1.0, 0.0), (0.0, 1.0), (h, h), (0.0, 0.0), (h, 0.0), (0.0, h), (h, 0.0), (0.0, h)]
+    }
+}
+
+/// The same in 1/32768ths. FFmpeg carries each rounding error to the next channel.
+priv fn mix_whole(channels: u64) -> Vec<(i32, i32)> {
+    match channels {
+        3 => [(32768, 0), (0, 32768), (0, 0)]
+        4 => [(14847, 0), (0, 14847), (10498, 10498), (7423, 7423)]
+        5 => [(13573, 0), (0, 13573), (9598, 9598), (9598, 0), (0, 9598)]
+        6 => [(13573, 0), (0, 13573), (9597, 9597), (0, 0), (9598, 0), (0, 9598)]
+        7 => [(11244, 0), (0, 11244), (7951, 7951), (0, 0), (5622, 5622), (7951, 0), (0, 7951)]
+        _ => [(10498, 0), (0, 10498), (7424, 7424), (0, 0), (7423, 0), (0, 7423), (7423, 0), (0, 7423)]
+    }
+}
+
+/// For a file that keeps its sample rate: FFmpeg mixes those in 16 bits.
+pub fn downmix(p: Pcm) -> Pcm requires p.channels.len() > 2 && p.channels.len() <= 8 {
+    let n = p.frames()
+    let left: Vec<i32> = Vec.filled(n, 16384)
+    let right: Vec<i32> = Vec.filled(n, 16384)
+    let shares = mix_whole(p.channels.len())
+    for c in 0..shares.len() {
+        let (l, r) = shares[c]
+        let src = p.channels[c].view_of()
+        for i in 0..n {
+            left[i] += src[i].to_i32() * l
+            right[i] += src[i].to_i32() * r
+        }
+    }
+    Pcm { rate: p.rate, channels: [[clamp16(x >> 15).to_i16() for x in left], [clamp16(x >> 15).to_i16() for x in right]] }
+}
+
+/// For a file that was resampled, before its samples are rounded.
+pub fn downmix_floats(channels: Vec<Vec<f32>>, rate: u32) -> Pcm requires channels.len() > 2 && channels.len() <= 8 {
+    let n = channels[0].len()
+    let shares = mix_shares(channels.len())
+    let total: f64 = 0.0
+    for (l, _) in shares { total += l }
+    let left: Vec<f32> = Vec.filled(n, 0.0)
+    let right: Vec<f32> = Vec.filled(n, 0.0)
+    // Float sums depend on their order. FFmpeg starts 5.1 and 7.1 with the centre.
+    let order: [u64; 8] = if shares.len() % 2 == 0 && shares.len() > 4 { [2, 0, 1, 3, 4, 5, 6, 7] } else { [0, 1, 2, 3, 4, 5, 6, 7] }
+    for i in 0..shares.len() {
+        let c = order[i]
+        let (l, r) = shares[c]
+        if l != 0.0 { add_scaled(channels[c], (l / total).to_f32(), mut left.slice_mut(0, n)) }
+        if r != 0.0 { add_scaled(channels[c], (r / total).to_f32(), mut right.slice_mut(0, n)) }
+    }
+    Pcm { rate, channels: [round_i16(left), round_i16(right)] }
+}
+
+priv fn add_scaled(src: [f32], k: f32, mut dst: [f32]) requires src.len() == dst.len() {
+    for i in 0..src.len() { dst[i] = std.f32.fma(src[i], k, dst[i]) }
+}

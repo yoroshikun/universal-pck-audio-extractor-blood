@@ -1,0 +1,201 @@
+/// Checks that need no outside tools. `tools/parity.py` compares whole runs with the original program.
+namespace pck_extractor
+
+/// vgmstream's Platinum ADPCM table, which `adpcm.blood` works out from two short rows.
+priv const REFERENCE_STEPS: [i32; 192] = [
+    -14, -10, -7, -5, -3, -2, -1, 0, 0, 1, 2, 3, 5, 7, 10, 14,
+    -28, -20, -14, -10, -7, -5, -3, -1, 1, 3, 5, 7, 10, 14, 20, 28,
+    -56, -40, -28, -20, -14, -10, -6, -2, 2, 6, 10, 14, 20, 28, 40, 56,
+    -112, -80, -56, -40, -28, -20, -12, -4, 4, 12, 20, 28, 40, 56, 80, 112,
+    -224, -160, -112, -80, -56, -40, -24, -8, 8, 24, 40, 56, 80, 112, 160, 224,
+    -448, -320, -224, -160, -112, -80, -48, -16, 16, 48, 80, 112, 160, 224, 320, 448,
+    -896, -640, -448, -320, -224, -160, -96, -32, 32, 96, 160, 224, 320, 448, 640, 896,
+    -1792, -1280, -896, -640, -448, -320, -192, -64, 64, 192, 320, 448, 640, 896, 1280, 1792,
+    -3584, -2560, -1792, -1280, -896, -640, -384, -128, 128, 384, 640, 896, 1280, 1792, 2560, 3584,
+    -7168, -5120, -3584, -2560, -1792, -1280, -768, -256, 256, 768, 1280, 1792, 2560, 3584, 5120, 7168,
+    -14336, -10240, -7168, -5120, -3584, -2560, -1536, -512, 512, 1536, 2560, 3584, 5120, 7168, 10240, 14336,
+    -28672, -20480, -14336, -10240, -7168, -5120, -3072, -1024, 1024, 3072, 5120, 7168, 10240, 14336, 20480, 28672,
+]
+
+priv const REFERENCE_NEXT: [u64; 192] = [
+    2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2,
+    3, 3, 2, 2, 1, 1, 1, 0, 0, 1, 1, 1, 2, 2, 3, 3,
+    4, 4, 3, 3, 2, 2, 2, 1, 1, 2, 2, 2, 3, 3, 4, 4,
+    5, 5, 4, 4, 3, 3, 3, 2, 2, 3, 3, 3, 4, 4, 5, 5,
+    6, 6, 5, 5, 4, 4, 4, 3, 3, 4, 4, 4, 5, 5, 6, 6,
+    7, 7, 6, 6, 5, 5, 5, 4, 4, 5, 5, 5, 6, 6, 7, 7,
+    8, 8, 7, 7, 6, 6, 6, 5, 5, 6, 6, 6, 7, 7, 8, 8,
+    9, 9, 8, 8, 7, 7, 7, 6, 6, 7, 7, 7, 8, 8, 9, 9,
+    10, 10, 9, 9, 8, 8, 8, 7, 7, 8, 8, 8, 9, 9, 10, 10,
+    11, 11, 10, 10, 9, 9, 9, 8, 8, 9, 9, 9, 10, 10, 11, 11,
+    11, 11, 11, 11, 10, 10, 10, 9, 9, 10, 10, 10, 11, 11, 11, 11,
+    11, 11, 11, 11, 11, 11, 11, 10, 10, 11, 11, 11, 11, 11, 11, 11,
+]
+
+test "Platinum ADPCM steps match vgmstream's table" {
+    for i in 0..192u64 {
+        assert pt_step(i / 16, i % 16) == REFERENCE_STEPS[i]
+        assert pt_next(i / 16, i % 16) == REFERENCE_NEXT[i]
+    }
+}
+
+priv fn hex(b: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for x in b { out.push_hex(x.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn samples_hash(p: Pcm) -> str {
+    let bytes: Vec<u8> = []
+    interleave(p, 0, p.frames(), mut bytes)
+    hex(std.crypto.sha256(bytes))
+}
+
+/// `expected.txt` holds hashes of what the original program (`vgmstream-cli` for the loops) wrote.
+test "every fixture decodes to the original program's samples" {
+    provide { std.sys.Host, Vorbis, CMemory } {
+        let expected = std.sys.Fs.read_text("tests/fixtures/expected.txt")?
+        let seen: u64 = 0
+        for package in ["bigendian", "codecs", "loops", "surround", "tiny"] {
+            let data = std.sys.Fs.read("tests/fixtures/$package.pck")?
+            let s = scan(data, package)
+            assert s.broken == 0
+            for w in s.wems {
+                let wem = data.view_of()[w.start..w.start + w.len]
+                let p = decode(wem, parse_header(wem)?)?
+                let line = "$package ${w.name} ${p.rate} ${p.channels.len()} ${samples_hash(p)}\n"
+                // Shown if it fails: the fixture that differs.
+                assert (if expected.contains(line) { "" } else { line }) == ""
+                seen += 1
+            }
+        }
+        assert seen == 26
+    }
+}
+
+test "every built-in codebook is whole" {
+    for aotuv in [false, true] {
+        for id in 0..598u32 {
+            let c = Copier { r: BitReader {}, w: BitWriter {} }
+            copy_table_book(mut c, id, aotuv)?
+        }
+    }
+}
+
+test "bits come back as they went in" {
+    let w = BitWriter {}
+    for i in 0..33u64 { w.put(i, ((0x9e3779b97f4a7c15u64 >> i) & 0xffff_ffff).to_u32()) }
+    w.finish()
+    let r = BitReader {}
+    for i in 0..33u64 {
+        let want = (0x9e3779b97f4a7c15u64 >> i) & ((1u64 << i) - 1)
+        assert r.get(w.bytes, i).to_u64() == want
+    }
+    assert !r.overrun
+    let _ = r.get(w.bytes, 32)
+    assert r.overrun
+}
+
+priv fn tone(rate: u32, n: u64) -> Vec<i16> {
+    [(std.f64.sin(i.to_f64() * 440.0 * 2.0 * std.f64.PI / rate.to_f64()) * 12000.0).to_i16() for i in 0..n]
+}
+
+test "a resampled tone is the same tone, at every length" {
+    for from in [8000u32, 22050, 24000, 32000, 48000, 96000] {
+        let r = Resampler.new(from, 44100)
+        let out = round_i16(r.run(tone(from, from.to_u64())))
+        assert out.len() == 44100
+        let want = tone(44100, 44100)
+        let worst: i32 = 0
+        // The edges are made up, so they don't have to match.
+        for i in 2000..42000u64 { worst = std.num.max<i32>(worst, (out[i].to_i32() - want[i].to_i32()).abs()) }
+        assert worst <= 40
+        for n in 0..200u64 { assert r.run(tone(from, n)).len() <= n * 44100 / from.to_u64() + 1 }
+    }
+}
+
+test "FLAC and WAV keep every sample" {
+    for channels in 1..9u64 {
+        let p = Pcm { rate: 44100, channels: [tone(8000 + ch.to_u32() * 1000, 5000) for ch in 0..channels] }
+        let raw: Vec<u8> = []
+        interleave(p, 0, 5000, mut raw)
+        let back: Vec<u8> = []
+        let format = flac.decode_into(encode_flac(p, 16)?, raw.len(), mut back)?
+        assert format.channels.to_u64() == channels
+        assert back.view_of().eq(raw)
+        let wav = read_wav(encode_wav(p))?
+        assert wav.rate == 44100
+        assert samples_hash(wav) == samples_hash(p)
+    }
+}
+
+test "an empty track still gives files" {
+    provide { Lame } {
+        let p = Pcm { rate: 44100, channels: [[], []] }
+        assert encode_flac(p, 16)?.len() == 42
+        assert encode_wav(p).len() == 44
+        assert encode_mp3(p, 320)?.len() > 0
+    }
+}
+
+test "MP3 frames have the rate and size asked for" {
+    provide { Lame } {
+        let p = Pcm { rate: 44100, channels: [tone(44100, 44100), tone(44100, 44100)] }
+        let mp3 = encode_mp3(p, 320)?
+        // MPEG-1 layer 3, 320 kbit/s, 44100 Hz.
+        assert mp3[0] == 0xff
+        assert mp3[1] == 0xfb
+        assert mp3[2] & 0xfc == 0xe0
+        // 1 s of audio, the encoder's delay, and the frame that says so.
+        let frames = mp3.len() / 1044
+        assert frames >= 40 && frames <= 42
+    }
+}
+
+priv fn chunk(mut b: std.bytes.Bytes, tag: str, body: [u8]) {
+    b.push_str(tag)
+    b.push_u32_le(body.len().to_u32())
+    b.push_bytes(body)
+}
+
+test "scanning finds names, skips strays and goes past broken files" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("junk WAVE junk")
+    b.push_str("RIFF\x00\x00\x00\x00WAVE")
+    let label: Vec<u8> = b"adtllabl\x0c\x00\x00\x00\x01\x00\x00\x00../up\x00\x00\x00"
+    chunk(mut b, "LIST", label)
+    chunk(mut b, "data", b"abcd")
+    // No data chunk before the next file.
+    b.push_str("RIFF\x00\x00\x00\x00WAVE")
+    b.push_str("RIFF\x00\x00\x00\x00WAVE")
+    chunk(mut b, "data", b"efgh")
+    let bytes = std.bytes.Bytes.into_vec(move b)
+    let s = scan(bytes, "p")
+    assert s.wems.len() == 2
+    assert s.wems[0].name == "p_2~.._up"
+    assert s.wems[1].name == "p_4"
+    assert s.broken == 1
+    let first = wem_bytes(bytes, s.wems[0])
+    assert std.bytes.load_u32_le(first, 4).to_u64() == first.len() - 8
+}
+
+test "settings are checked" {
+    let c = parse_config("{\"cleanup\": false, \"mp3\": {\"encode\": true, \"sample_rate\": 48000, \"bit_rate\": 192}}")
+    assert c is .Ok(_)
+    if c is .Ok(x) {
+        assert !x.cleanup
+        assert x.mp3.sample_rate == 48000
+        assert x.flac.sample_rate == 44100
+    }
+    for bad in ["", "[]", "{\"flac\": {\"bit_depth\": 17}}", "{\"mp3\": {\"sample_rate\": 12345}}", "{\"bms_script\": \"other.bms\"}"] {
+        assert parse_config(bad) is .Err(_)
+    }
+}
+
+test "packages with the same name get their own folders" {
+    let p: Vec<Package> = [Package { path: "a/x.pck", name: "x" }, Package { path: "b/x.pck", name: "x" }, Package { path: "c/y.pck", name: "y" }]
+    separate_names(mut p)
+    assert p[0].name == "x"
+    assert p[1].name == "x (2)"
+    assert p[2].name == "y"
+}

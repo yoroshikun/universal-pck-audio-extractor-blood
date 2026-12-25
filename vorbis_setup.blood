@@ -1,0 +1,292 @@
+/// Wwise strips Vorbis headers down: this file builds the standard ones back. The format was worked
+/// out by hcs in ww2ogg; this follows vgmstream's `vorbis_custom_utils_wwise.c`.
+namespace pck_extractor
+
+@derive(Copy, Eq, Show)
+pub enum SetupKind {
+    /// Three whole Vorbis headers.
+    Triad
+    /// Whole codebooks, and the rest as is.
+    Full
+    /// Trimmed codebooks in the file.
+    Inline
+    /// Numbers into Wwise's own codebook table.
+    Standard
+    /// The same, for the aoTuV 6.03 table.
+    Aotuv
+}
+
+/// What an audio packet needs to become a standard one.
+pub struct Modes {
+    pub bits: u64 = 0
+    pub long: Vec<bool> = []
+}
+
+priv struct Copier {
+    r: BitReader
+    w: BitWriter
+}
+
+/// Moves `n` bits across, widened to `to`.
+priv fn Copier.widen(mut c: Copier, b: [u8], n: u64, to: u64) -> u32 {
+    let v = c.r.get(b, n)
+    c.w.put(to, v)
+    v
+}
+
+priv fn Copier.pass(mut c: Copier, b: [u8], n: u64) -> u32 { c.widen(b, n, n) }
+
+priv fn bit_width(v: u32) -> u64 { 32 - v.leading_zeros().to_u64() }
+
+/// How many values per dimension a type 1 lookup has: the largest `v` with `v^dims <= entries`.
+pub fn quant_values(entries: u32, dims: u32) -> u64 {
+    if dims == 0 { return 0 }
+    let v: u64 = 1
+    loop {
+        let power: u64 = 1
+        for _ in 0..dims {
+            power *= v + 1
+            if power > entries.to_u64() { return v }
+        }
+        v += 1
+    }
+}
+
+priv fn copy_lookup(mut c: Copier, b: [u8], entries: u32, dims: u32) {
+    let _ = c.pass(b, 32)
+    let _ = c.pass(b, 32)
+    let bits = c.pass(b, 4).to_u64() + 1
+    let _ = c.pass(b, 1)
+    for _ in 0..quant_values(entries, dims) { let _ = c.pass(b, bits) }
+}
+
+priv fn copy_ordered(mut c: Copier, b: [u8], entries: u32) fails { AudioError } {
+    let _ = c.pass(b, 5)
+    let at: u32 = 0
+    while at < entries {
+        let run = c.pass(b, bit_width(entries - at))
+        if c.r.overrun || run > entries - at { fail .Malformed }
+        at += run
+    }
+}
+
+/// `full` books are already standard. The others have fewer bits per field.
+priv fn copy_book(mut c: Copier, b: [u8], full: bool) fails { AudioError } {
+    let dims: u32 = 0
+    let entries: u32 = 0
+    if full {
+        if c.pass(b, 24) != 0x564342 { fail .Malformed }
+        dims = c.pass(b, 16)
+        entries = c.pass(b, 24)
+    } else {
+        c.w.put(24, 0x564342)
+        dims = c.widen(b, 4, 16)
+        entries = c.widen(b, 14, 24)
+    }
+    if c.pass(b, 1) == 1 {
+        copy_ordered(mut c, b, entries)?
+    } else {
+        let len_bits: u64 = if full { 5 } else { c.r.get(b, 3).to_u64() }
+        if len_bits == 0 || len_bits > 5 { fail .Malformed }
+        let sparse = c.pass(b, 1) == 1
+        for _ in 0..entries {
+            if c.r.overrun { fail .Malformed }
+            if !sparse || c.pass(b, 1) == 1 { let _ = c.widen(b, len_bits, 5) }
+        }
+    }
+    let lookup = c.widen(b, if full { 4 } else { 1 }, 4)
+    if lookup > 1 { fail .Malformed }
+    if lookup == 1 { copy_lookup(mut c, b, entries, dims) }
+    if c.r.overrun { fail .Malformed }
+}
+
+/// Codebook `id` of a built-in table. `CODEBOOKS` starts with "WVCB" and two counts, then an
+/// (offset, size) row per book, standard ones first.
+priv fn table_book(id: u32, aotuv: bool) -> Chunk fails { AudioError } {
+    let standard = std.bytes.load_u32_le(CODEBOOKS, 4)
+    let count = std.bytes.load_u32_le(CODEBOOKS, if aotuv { 8 } else { 4 })
+    if id >= count { fail .Malformed }
+    let row = 12 + 8 * (id + (if aotuv { standard } else { 0 })).to_u64()
+    let at = std.bytes.load_u32_le(CODEBOOKS, row).to_u64()
+    let size = std.bytes.load_u32_le(CODEBOOKS, row + 4).to_u64()
+    Chunk { at, size }
+}
+
+priv fn copy_table_book(mut c: Copier, id: u32, aotuv: bool) fails { AudioError } {
+    let place = table_book(id, aotuv)?
+    let book = CODEBOOKS[place.at..place.at + place.size]
+    let inner = Copier { r: BitReader {}, w: std.mem.replace(mut c.w, BitWriter {}) }
+    copy_book(mut inner, book, false)?
+    // The wrong table shows up as a book of another size.
+    if inner.r.position() / 8 + 1 != book.len() { fail .Malformed }
+    c.w = inner.w
+}
+
+priv fn copy_floors(mut c: Copier, b: [u8], books: u32) -> u32 fails { AudioError } {
+    let count = c.pass(b, 6) + 1
+    for _ in 0..count {
+        c.w.put(16, 1)
+        let parts = c.pass(b, 5)
+        let classes: Vec<u32> = []
+        let top: u32 = 0
+        for _ in 0..parts {
+            let k = c.pass(b, 4)
+            classes.push(k)
+            top = std.num.max<u32>(top, k)
+        }
+        let dims: Vec<u32> = []
+        for _ in 0..top + 1 {
+            dims.push(c.pass(b, 3) + 1)
+            let sub = c.pass(b, 2)
+            if sub != 0 && c.pass(b, 8) >= books { fail .Malformed }
+            for _ in 0..1u32 << sub {
+                if c.pass(b, 8) > books { fail .Malformed }
+            }
+        }
+        let _ = c.pass(b, 2)
+        let range = c.pass(b, 4).to_u64()
+        for k in classes {
+            for _ in 0..dims[k.to_u64()] { let _ = c.pass(b, range) }
+        }
+    }
+    count
+}
+
+priv fn copy_residues(mut c: Copier, b: [u8], books: u32) -> u32 fails { AudioError } {
+    let count = c.pass(b, 6) + 1
+    for _ in 0..count {
+        if c.widen(b, 2, 16) > 2 { fail .Malformed }
+        for _ in 0..3 { let _ = c.pass(b, 24) }
+        let classes = c.pass(b, 6) + 1
+        if c.pass(b, 8) >= books { fail .Malformed }
+        let used: u32 = 0
+        for _ in 0..classes {
+            let cascade = c.pass(b, 3)
+            if c.pass(b, 1) == 1 { cascade |= c.pass(b, 5) << 3 }
+            used += cascade.popcount()
+        }
+        for _ in 0..used {
+            if c.pass(b, 8) >= books { fail .Malformed }
+        }
+    }
+    count
+}
+
+priv fn copy_mappings(mut c: Copier, b: [u8], channels: u32, floors: u32, residues: u32) -> u32 fails { AudioError } {
+    let count = c.pass(b, 6) + 1
+    for _ in 0..count {
+        c.w.put(16, 0)
+        let submaps: u32 = if c.pass(b, 1) == 1 { c.pass(b, 4) + 1 } else { 1 }
+        if c.pass(b, 1) == 1 {
+            let width = bit_width(channels - 1)
+            for _ in 0..c.pass(b, 8) + 1 {
+                let magnitude = c.pass(b, width)
+                let angle = c.pass(b, width)
+                if magnitude == angle || magnitude >= channels || angle >= channels { fail .Malformed }
+            }
+        }
+        if c.pass(b, 2) != 0 { fail .Malformed }
+        if submaps > 1 {
+            for _ in 0..channels {
+                if c.pass(b, 4) >= submaps { fail .Malformed }
+            }
+        }
+        for _ in 0..submaps {
+            let _ = c.pass(b, 8)
+            if c.pass(b, 8) >= floors { fail .Malformed }
+            if c.pass(b, 8) >= residues { fail .Malformed }
+        }
+    }
+    count
+}
+
+/// Builds a standard setup header from the Wwise setup packet `b`.
+pub fn build_setup(b: [u8], kind: SetupKind, channels: u32, mut modes: Modes) -> Vec<u8> fails { AudioError } {
+    let c = Copier { r: BitReader {}, w: BitWriter {} }
+    for x in b"\x05vorbis" { c.w.put(8, x.to_u32()) }
+    let books = c.pass(b, 8) + 1
+    for _ in 0..books {
+        match kind {
+            .Full => copy_book(mut c, b, true)?
+            .Inline => copy_book(mut c, b, false)?
+            .Standard => {
+                let id = c.r.get(b, 10)
+                copy_table_book(mut c, id, false)?
+            }
+            .Aotuv => {
+                let id = c.r.get(b, 10)
+                copy_table_book(mut c, id, true)?
+            }
+            .Triad => fail .Malformed
+        }
+    }
+    // One time domain transform, which Vorbis never used.
+    c.w.put(22, 0)
+    if kind == .Full {
+        while c.r.position() < b.len() * 8 { let _ = c.pass(b, 1) }
+    } else {
+        let floors = copy_floors(mut c, b, books)?
+        let residues = copy_residues(mut c, b, books)?
+        let mappings = copy_mappings(mut c, b, channels, floors, residues)?
+        let count = c.pass(b, 6) + 1
+        modes.bits = bit_width(count - 1)
+        modes.long.clear()
+        for _ in 0..count {
+            modes.long.push(c.pass(b, 1) == 1)
+            c.w.put(32, 0)
+            if c.pass(b, 8) >= mappings { fail .Malformed }
+        }
+    }
+    if c.r.overrun { fail .Malformed }
+    c.w.put(1, 1)
+    c.w.finish()
+    c.w.bytes
+}
+
+pub fn build_identification(channels: u8, rate: u32, small_exp: u8, big_exp: u8) -> Vec<u8> {
+    let out: Vec<u8> = b"\x01vorbis\x00\x00\x00\x00"
+    out.push(channels)
+    for shift in 0..4u32 { out.push((rate >> (shift * 8)).to_u8()) }
+    for _ in 0..12 { out.push(0) }
+    out.push((big_exp << 4) | (small_exp & 15))
+    out.push(1)
+    out
+}
+
+/// An empty comment header.
+pub const COMMENT_HEADER: [u8; 16] = b"\x03vorbis\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+
+/// Turns a trimmed audio packet back into a standard one. Wwise leaves out the packet type bit and
+/// the two window bits; those come from the packets on either side. `next` is the first byte of the
+/// packet after this one.
+pub fn rebuild_packet(
+    b: [u8], next: Option<u8>, modes: Modes, mut previous_long: bool, mut out: Vec<u8>,
+) fails { AudioError } {
+    out.clear()
+    let bits = modes.bits.to_u32()
+    let mask = (1u32 << bits) - 1
+    let first = b[0].to_u32()
+    let mode = first & mask
+    if mode.to_u64() >= modes.long.len() { fail .Malformed }
+    let long = modes.long[mode.to_u64()]
+    let acc = mode << 1
+    let used = 1 + bits
+    if long {
+        let next_long = if next is .Some(n) { modes.long.get_cloned((n.to_u32() & mask).to_u64()) ?? false } else { false }
+        if previous_long { acc |= 1u32 << used }
+        if next_long { acc |= 2u32 << used }
+        used += 2
+    }
+    previous_long = long
+    acc |= (first >> bits) << used
+    used += 8 - bits
+    out.push(acc.to_u8())
+    acc >>= 8
+    used -= 8
+    for x in b[1..] {
+        acc |= x.to_u32() << used
+        out.push(acc.to_u8())
+        acc >>= 8
+    }
+    out.push(acc.to_u8())
+}

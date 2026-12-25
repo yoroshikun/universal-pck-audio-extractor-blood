@@ -1,0 +1,64 @@
+/// FLAC and WAV files.
+namespace pck_extractor
+
+/// FLAC at 16 bits, or at 24 when the settings ask for more: the source never has more than 16, so
+/// the extra bits are zero.
+pub fn encode_flac(p: Pcm, bits: u32) -> Vec<u8> fails { AudioError } {
+    let wide = bits > 16
+    let format = flac.Format { sample_rate: p.rate, channels: p.channels.len().to_u8(), bits_per_sample: if wide { 24 } else { 16 } }
+    let enc = flac.Encoder.new(format) catch { _ => fail .BadOutput }
+    let n = p.frames()
+    let out: Vec<u8> = Vec.with_capacity(n * p.channels.len() * 2 + 4096)
+    out.push_bytes(enc.stream_header())
+    let block: Vec<u8> = []
+    let raw: Vec<u8> = []
+    let packet: Vec<u8> = Vec.with_capacity(enc.max_encoded_frame_bytes())
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min<u64>(at + enc.block_size(), n)
+        interleave(p, at, end, mut block)
+        if wide {
+            raw.clear()
+            for i in 0..block.len() / 2 {
+                raw.push(0)
+                raw.push(block[i * 2])
+                raw.push(block[i * 2 + 1])
+            }
+        }
+        let _ = enc.encode_frame_into(if wide { raw } else { block }, mut packet) catch { _ => fail .BadOutput }
+        out.append_copy(packet)
+        at = end
+    }
+    let header = enc.stream_header()
+    for i in 0..header.len() { out[i] = header[i] }
+    out
+}
+
+pub fn encode_wav(p: Pcm) -> Vec<u8> {
+    let ch = p.channels.len()
+    let size = (p.frames() * ch * 2).to_u32()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44 + size.to_u64())
+    out.push_str("RIFF")
+    out.push_u32_le(36 + size)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(ch.to_u16())
+    out.push_u32_le(p.rate)
+    out.push_u32_le(p.rate * ch.to_u32() * 2)
+    out.push_u16_le(ch.to_u16() * 2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    let block: Vec<u8> = []
+    interleave(p, 0, p.frames(), mut block)
+    out.push_bytes(block)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads a 16-bit PCM WAV file, such as `vgmstream-cli` writes.
+pub fn read_wav(b: [u8]) -> Pcm fails { AudioError } {
+    let h = parse_header(b)?
+    if h.codec != .Pcm16 { fail .Malformed }
+    Pcm { rate: h.rate, channels: decode_pcm16(b, h) }
+}
