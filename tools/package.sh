@@ -20,7 +20,7 @@ cp resources/config.json "dist/$name/resources/"
 cd dist
 if [ -n "$exe" ]; then
     rm -f "$name.zip"
-    powershell -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '$name.zip'"
+    /c/Windows/System32/tar.exe -a -cf "$name.zip" "$name"
 else
     COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name"
 fi

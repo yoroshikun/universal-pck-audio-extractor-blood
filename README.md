@@ -24,6 +24,7 @@ Apple M6, macOS 27, medians of 5 runs taking turns, 44.1 kHz 16-bit FLAC and 320
 | macOS, Apple silicon | 6.18 MB | 1.23 MB |
 | Linux, ARM | | 1.26 MB |
 | Linux, x86-64 | | 1.42 MB |
+| Windows, x86-64 | | 1.50 MB |
 | Also needs | quickbms (15.1 MB), vgmstream, ffmpeg | nothing |
 
 It needs about 55 MB of memory for the 12 songs. Version 0.1.0 needed about 730 MB, because it held
@@ -43,11 +44,13 @@ faster and keeps every byte the same.
 
 | System | State |
 | --- | --- |
-| macOS 15 or later, Apple silicon | tested on macOS 27 |
-| Linux, x86-64 (2013 or newer processor) and ARM, glibc 2.36 or later | tested in containers, x86-64 under emulation |
-| Windows 10 or 11, x86-64 | build scripts are ready, **not built or tested yet**; Blood's own Windows support is experimental |
+| macOS 15 or later, Apple silicon | tested on macOS 15 and 27 |
+| Linux, x86-64 and ARM, glibc 2.36 or later | tested on Ubuntu 24.04, and ARM on Debian 12 |
+| Windows 10 or 11, x86-64 | tested on Windows Server 2025; Blood's own Windows support is experimental |
 
-`.github/workflows/build.yml` builds and tests all of them.
+On x86-64 it needs a processor with AVX2, from about 2013 or later. On Windows it needs the
+[Microsoft Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), which most PCs have.
+`.github/workflows/build.yml` builds and tests every system. Speed was only measured on the Mac.
 
 ## Use
 
@@ -84,8 +87,9 @@ runs `vgmstream-cli`, if that is on `PATH`.
 - FLAC: mono, and tracks that keep their sample rate, are identical. Resampled stereo and surround is
   up to 1/32768 apart, because ffmpeg's ARM code cuts those samples off instead of rounding them.
 
-That is on a Mac. On Linux, libvorbis rounds about 1 in 4,000 Vorbis samples the other way, by
-1/32768, and LAME's choices differ slightly too.
+That is on a Mac. On Linux and Windows, libvorbis rounds a few Vorbis samples the other way, by
+1/32768 (about 1 in 4,000 on x86-64 Linux), and LAME's choices differ slightly too. LAME's choices
+seem to depend on the compiler: with an older Xcode, about one MP3 in five had different bytes.
 
 Different on purpose: two packages with the same name get separate folders (`x`, `x (2)`), and a
 broken file doesn't stop the ones after it.
@@ -101,7 +105,7 @@ MP3 (`mp3.blood`), the next is decoded (`wwise.blood`, `adpcm.blood`, `vorbis.bl
 
 ## Licences
 
-`tools/vendor.sh` builds LAME (LGPL, with `tools/lame.patch`), libvorbis and libogg (BSD) from pinned sources; the program
-links them statically. `resample.blood` and the downmix in `mp3.blood` are ports of FFmpeg code
+`tools/vendor.sh` builds LAME (LGPL, with `tools/lame.patch`), libvorbis and libogg (BSD) from pinned
+sources; the program links them statically. `resample.blood` and the downmix in `mp3.blood` are ports of FFmpeg code
 (LGPL 2.1 or later). The Wwise parts and `codebooks.blood` follow vgmstream (ISC-style licence) and
 ww2ogg. The notices are in `licenses/`.
