@@ -3,7 +3,7 @@
 Extracts the audio in Wwise `.pck` packages to FLAC and MP3. There is a desktop app and a command-line
 program, and both do the same work with the same code.
 
-[![Play the introduction film: 40 seconds, with sound](docs/intro.jpg)](docs/intro.mp4)
+https://github.com/user-attachments/assets/908e43fa-5f92-410f-8e31-59ad6df3d2d6
 
 *The introduction film: 40 seconds, with sound. Its sources are in `video/`.*
 

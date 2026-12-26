@@ -34,4 +34,6 @@ ffmpeg -i pck_intro.mp4 $X -pass 1 -an -f null /dev/null
 ffmpeg -i pck_intro.mp4 $X -pass 2 -c:a aac -b:a 160k -movflags +faststart -map_metadata -1 intro.mp4
 ```
 
+GitHub only plays videos attached to an issue or pull request, not files in the repository. So the player in the main README is that copy attached to pull request 1. For a new film, attach the new copy to a pull request (`gh pr create --attach`) and put its address in the README, on a line of its own.
+
 A new recording takes its own time. If it is not 47 pictures and 1.5 s long, change `RUN_PICTURES` and the times written in the film to match.
