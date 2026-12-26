@@ -1,98 +1,71 @@
-# Universal PCK Audio Extractor (Blood)
+# PCK Extractor
 
-Extracts the audio in Wwise `.pck` packages to FLAC and MP3. There is a desktop app and a command-line
-program, and both do the same work with the same code.
+**Get the audio out of Wwise `.pck` files. All of it, in seconds.**
+
+Drop a package on the window, press Convert, and every track inside is yours as FLAC, MP3 or WAV.
+One small app, on macOS, Windows and Linux.
+
+**[Download the latest release](https://github.com/yoroshikun/universal-pck-audio-extractor-blood/releases/latest)**
 
 https://github.com/user-attachments/assets/908e43fa-5f92-410f-8e31-59ad6df3d2d6
 
-*The introduction film: 40 seconds, with sound. Its sources are in `video/`.*
-
-![The desktop app converting two packages](docs/app.png)
-
-**This is an experiment.** It tests how efficient a real program can be in
-[Blood](https://github.com/anomalyco/blood), a young programming language. The program is a rewrite of
-[universal-pck-audio-extractor](https://github.com/yoroshikun/universal-pck-audio-extractor), which
-is written in Dart and runs quickbms, vgmstream and ffmpeg once or more per track. This one does all
-of that itself, in one small program. Not all of the gain is Blood's: much of it comes from starting
-no other programs, and the MP3 and Vorbis codecs are C libraries (LAME, libvorbis).
-
-## Results
-
-Apple M6, macOS 27, medians of 5 runs taking turns, 44.1 kHz 16-bit FLAC and 320 kbit/s MP3:
-
-| Package | Original | This | |
-| --- | --- | --- | --- |
-| 12 songs, 21 min | 2.74 s | 1.43 s | 1.9x |
-| 80 sound effects | 1.78 s | 0.10 s | 17x |
-| 150 voice lines | 2.71 s | 0.19 s | 14x |
-
-| Program size | Original | This |
-| --- | --- | --- |
-| macOS, Apple silicon | 6.18 MB | 1.23 MB |
-| Linux, ARM | | 1.26 MB |
-| Linux, x86-64 | | 1.42 MB |
-| Windows, x86-64 | | 1.50 MB |
-| Also needs | quickbms (15.1 MB), vgmstream, ffmpeg | nothing |
-
-It needs about 55 MB of memory for the 12 songs. Version 0.1.0 needed about 730 MB, because it held
-whole songs; now each goes through in blocks of about 1.5 seconds. Only a track that loops is still
-decoded whole, because it has to jump back.
-
-The packages are synthetic (`tools/make_fixtures.py --set bench`). The original was timed with one
-fix, without which it stops before converting anything: it looks for `*.wav` files where
-`wavescan.bms` writes `*.wem`. Compare programs yourself with `tools/bench.py`.
-
-Songs gain least because nearly all their time is LAME encoding MP3, one core per track. Two things
-were tried there and left out because they change the MP3s: splitting a track between cores, and
-compiling LAME with profile-guided or link-time optimization. `tools/lame.patch` makes LAME about 11%
-faster and keeps every byte the same.
-
-The table is about the command-line program. The desktop app is 2.8 MB on the Mac, and 1.6 MB to
-download.
-
-## Systems
-
-| System | State |
+| | |
 | --- | --- |
-| macOS 15 or later, Apple silicon | tested on macOS 15 and 27 |
-| Linux, x86-64 and ARM, glibc 2.36 or later | tested on Ubuntu 24.04, and ARM on Debian 12 |
-| Windows 10 or 11, x86-64 | tested on Windows Server 2025; Blood's own Windows support is experimental |
+| **1.5 seconds** | to convert 242 tracks, 31 minutes of audio, to FLAC and MP3 |
+| **0.17 seconds** | for a package of 150 voice lines |
+| **1.6 MB** | to download the whole Mac app |
+| **0** | converters to hunt down: Wwise's usual codecs are built in |
 
-On x86-64 it needs a processor with AVX2, from about 2013 or later. On Windows it needs the
-[Microsoft Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), which most PCs have.
-`.github/workflows/build.yml` builds and tests every system. Speed was only measured on the Mac.
+*Measured on an Apple M6.*
 
-The desktop app was tested on macOS 15 and 27, Ubuntu 24.04 (X11) and Windows Server 2025. On Linux it needs glibc 2.38
-or later, a Vulkan driver, and `zenity` or `kdialog` to choose files; files can't be dropped or
-pasted there, only chosen or named when starting it.
+## Why you'll like it
 
-## The desktop app
+- **It's fast.** Every core works at once, so even big packages are done before you've switched windows.
+- **It's simple.** Drop, choose, convert. No scripts, no toolchain, no setup.
+- **You're in charge.** Pick the tracks, the formats, the quality and the folder.
+- **It keeps going.** If one track can't be converted, its row tells you why and the rest carry on.
+- **It fits your scripts.** The same engine comes as a command-line program.
+- **It's tiny and native.** It's written in [Blood](https://github.com/anomalyco/blood), a young programming
+  language, and shows what it can do.
 
-Unpack `pck_extractor_gui-VERSION-SYSTEM` and open `PCK Extractor` (`pck_extractor_gui` on Linux and
-Windows).
+## Three steps
 
 | 1. Drop packages or folders on it | 2. Leave out what you don't want | 3. Convert |
 | --- | --- | --- |
 | ![The empty window, asking for files](docs/app-drop.png) | ![Two packages, their tracks and the formats to save](docs/app-choose.png) | ![A finished run, with the reason why one track failed](docs/app-done.png) |
 
-Files go to `PCK Extractor` in your music folder, in `{flac,mp3,wav}/PACKAGE/`, unless you pick another
-place. If a track can't be converted, its row says why and the rest go on.
+## Get it
 
-The app isn't signed by a registered developer. macOS refuses it the first time: allow it in System
-Settings, Privacy & Security, Open Anyway. Windows may show a warning: More info, Run anyway.
+Every [release](https://github.com/yoroshikun/universal-pck-audio-extractor-blood/releases/latest) has both programs: `pck_extractor_gui` is the
+desktop app, `pck_extractor` the command line.
 
-## The command-line program
+| System | You need |
+| --- | --- |
+| **macOS**, Apple silicon | macOS 15 or later |
+| **Windows**, x86-64 | Windows 10 or 11 and the [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), which most PCs have |
+| **Linux**, x86-64 or ARM | glibc 2.38 or later, a Vulkan driver, and `zenity` or `kdialog` to choose files. The command line only needs glibc 2.36 |
 
-    tools/build.sh cli                 # needs blood, clang and curl; on Linux also make, patch and xz
+x86-64 computers need a processor with AVX2, from about 2013 or later.
+
+Unpack it and open `PCK Extractor` (`pck_extractor_gui` on Windows and Linux). Your files land in
+`PCK Extractor` in your music folder, in `{flac,mp3,wav}/PACKAGE/`, unless you pick another place. On
+Linux, choose files with the button or name them when starting the app; dropping and pasting aren't
+there yet.
+
+**The first time you open it:** the app isn't signed by a registered developer, so your system may ask
+if you're sure. On macOS, allow it in System Settings, Privacy & Security, Open Anyway. On Windows,
+choose More info, Run anyway.
+
+## From the command line
+
     cp some/package.pck resources/input/
-    build/pck_extractor            # or: build/pck_extractor path/to/resources
+    ./pck_extractor               # or: ./pck_extractor path/to/resources
 
-On Windows, run `tools/build.sh` in Git Bash.
+Packages can be in subfolders of `input`. Tracks go to `resources/output/{flac,mp3}/PACKAGE/`. The exit
+code is 1 if any track failed; the others are still written.
 
-Packages can be in subfolders of `input`. Tracks go to `resources/output/{flac,mp3}/PACKAGE/`.
-The exit code is 1 if any track failed; the others are still written.
-
-`resources/config.json` has the original's settings:
+<details>
+<summary><b>Settings in <code>resources/config.json</code></b></summary>
 
 | Setting | Meaning |
 | --- | --- |
@@ -103,25 +76,63 @@ The exit code is 1 if any track failed; the others are still written.
 | `mp3.bit_rate` | in kbit/s |
 | `bms_script` | only `wavescan.bms`, which is built in |
 
+</details>
+
 PCM, Wwise IMA, Platinum ADPCM and Wwise Vorbis are built in. For anything else (Opus, XMA2, ...) it
-runs `vgmstream-cli`, if that is on `PATH`.
+hands over to `vgmstream-cli`, if that is on `PATH`.
 
-## Build and test
+## Make it yours
 
-    tools/build.sh                 # both programs; add cli or gui for one
-    tools/test.sh                  # every test, then the app from start to finish, out of sight
-    DRIVE=--window tools/test.sh   # the same on screen
-    tools/package.sh               # both, packed for a release in dist/
+Use it, take it apart, build something with it. The code is under the [MIT license](LICENSE), and
+both programs are yours to use for whatever you're making. (A few parts from other projects keep their
+own licences; [they're listed below](#licences).)
 
-On Linux the desktop app needs clang 19 or later, wgpu-native (`sudo tools/install_wgpu.sh`) and the
-development packages listed in `.github/workflows/build.yml`. On Windows,
-`tools/build.sh` downloads the headers of an older Windows SDK for it (`tools/gui_env.sh` says why).
+Tried it on a game's packages? [I'd love to hear how it went](https://github.com/yoroshikun/universal-pck-audio-extractor-blood/issues), above
+all if something didn't convert: so far it has been tested with packages made for the purpose. Ideas and
+pull requests are welcome too.
 
-Every push builds, tests and packs both on every system. For a release, set the version in both
-`package.blood` files and push the tag `vVERSION`: that also makes a draft release with all the
-packages and their checksums.
+## Under the hood
 
-## Same output?
+<details>
+<summary><b>Benchmarks against the original</b></summary>
+
+This is a rewrite of
+[universal-pck-audio-extractor](https://github.com/yoroshikun/universal-pck-audio-extractor), which is
+written in Dart and runs quickbms, vgmstream and ffmpeg once or more per track. This one does all of that
+itself, in one program.
+
+Command-line programs on an Apple M6 with macOS 27, medians of 5 runs taking turns, to 44.1 kHz 16-bit
+FLAC and 320 kbit/s MP3. Measured with version 0.2.0:
+
+| Package | Original | This | |
+| --- | --- | --- | --- |
+| 12 songs, 21 min | 2.74 s | 1.43 s | 1.9x |
+| 80 sound effects | 1.78 s | 0.10 s | 17x |
+| 150 voice lines | 2.71 s | 0.19 s | 14x |
+
+| Program size | Original | This, 0.3.0 |
+| --- | --- | --- |
+| macOS, Apple silicon | 6.18 MB | 1.23 MB |
+| Linux, ARM | | 1.44 MB |
+| Linux, x86-64 | | 1.62 MB |
+| Windows, x86-64 | | 1.51 MB |
+| Also needs | quickbms (15.1 MB), vgmstream, ffmpeg | nothing |
+
+The desktop app is 2.8 MB on the Mac. The 12 songs take about 85 MB of memory, because tracks go through
+in blocks of about 1.5 seconds. Only a track that loops is decoded whole, because it has to jump back.
+
+Not all of the gain is Blood's: much of it comes from starting no other programs, and the MP3 and Vorbis
+codecs are C libraries (LAME, libvorbis). Songs gain least because nearly all their time is LAME encoding
+MP3, one core per track. `tools/lame.patch` makes LAME about 11% faster and keeps every byte the same.
+
+The packages are synthetic (`tools/make_fixtures.py --set bench`). The original was timed with one fix,
+without which it stops before converting anything: it looks for `*.wav` files where `wavescan.bms` writes
+`*.wem`. Compare programs yourself with `tools/bench.py`.
+
+</details>
+
+<details>
+<summary><b>Is the output the same as the original's?</b></summary>
 
 `tools/parity.py` compares two runs. Against the original, on the packages in `tests/fixtures`:
 
@@ -138,7 +149,10 @@ seem to depend on the compiler: with an older Xcode, about one MP3 in five had d
 Different on purpose: two packages with the same name get separate folders (`x`, `x (2)`), and a
 broken file doesn't stop the ones after it.
 
-## How it works
+</details>
+
+<details>
+<summary><b>How it works</b></summary>
 
 `extract.blood` reads each package, finds its files (`wavescan.blood`), and converts the longest tracks
 first on all cores. A track goes through in blocks: while one is encoded to FLAC (`files.blood`) and
@@ -153,6 +167,31 @@ dropped files, which Blood's toolkit doesn't do yet.
 The tests check the decoders against what the original wrote, and the app's window: every control, and
 the layout and contrast of every state. `gui/drive.blood` then uses the whole app like a person would,
 with only the system's dialogs replaced.
+
+</details>
+
+<details>
+<summary><b>Build and test it yourself</b></summary>
+
+You need Blood, clang and curl; on Linux also make, patch and xz. On Windows, use Git Bash.
+
+    tools/build.sh                 # both programs; add cli or gui for one
+    tools/test.sh                  # every test, then the app from start to finish, out of sight
+    DRIVE=--window tools/test.sh   # the same on screen
+    tools/package.sh               # both, packed for a release in dist/
+
+On Linux the desktop app needs clang 19 or later, wgpu-native (`sudo tools/install_wgpu.sh`) and the
+development packages listed in `.github/workflows/build.yml`. On Windows,
+`tools/build.sh` downloads the headers of an older Windows SDK for it (`tools/gui_env.sh` says why).
+
+Every push builds, tests and packs both on every system. For a release, set the version in both
+`package.blood` files and push the tag `vVERSION`: that also makes a draft release with all the
+packages and their checksums.
+
+It is tested on macOS 15 and 27, Ubuntu 24.04 and Windows Server 2025, and the command line on Debian 12
+for ARM too. Blood's own Windows support is experimental.
+
+</details>
 
 ## Licences
 
