@@ -45,6 +45,26 @@ jobs:
           sudo apt-get install -y -qq clang-19 unzip xvfb mesa-vulkan-drivers libwayland-dev libxkbcommon-dev \
             libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev
           sudo tools/install_wgpu.sh
+      - name: Diagnose inline assembly (temporary)
+        if: runner.os == 'Windows'
+        run: |
+          set +e
+          blood pkg fetch
+          clang --version
+          pkgs=$(cygpath "$LOCALAPPDATA")/blood/cache/v1/pkgs
+          cd "$pkgs"
+          for f in */win/desktop_win.c */win/d3d12_win.c */win/text_win.c */win/shell_win.c */win/uia_win.c; do
+            d=$(dirname "$(dirname "$f")")
+            for extra in "" "-D__INTRIN_H"; do
+              flags="-std=c23 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -DCOBJMACROS -mavx2 -I$d -I$d/win -I$d/mac $extra"
+              echo "=== $f [$extra]"
+              clang -E $flags "$f" > /tmp/pp.i
+              awk '/^# [0-9]+ "/ { h=$3 } !/^#/ && /(^|[^A-Za-z0-9_])(__asm__|__asm|_asm|asm)([^A-Za-z0-9_]|$)/ { n[h]++; if (!(h in l)) l[h]=substr($0,1,160) } END { for (h in n) print n[h], h, l[h] }' /tmp/pp.i
+              grep -E '^# [0-9]+ ".*intrin.h" 1' -B3 /tmp/pp.i | head -8
+              clang -c $flags "$f" -o /tmp/x.o 2>&1 | grep -E "error" | head -8
+            done
+          done
+          exit 0
       - name: Build
         run: tools/build.sh
       - name: Test
