@@ -68,6 +68,19 @@ jobs:
           test "$(find run/output/mp3 -name '*.mp3' | wc -l)" -eq 26
       - name: Pack
         run: tools/package.sh
+      - name: Start the packed app
+        run: |
+          mkdir packed
+          case $RUNNER_OS in
+            Windows) /c/Windows/System32/tar.exe -xf dist/pck_extractor_gui-*.zip -C packed; app=pck_extractor_gui.exe screen= ;;
+            macOS) ditto -x -k dist/pck_extractor_gui-*.zip packed; app="PCK Extractor.app/Contents/MacOS/pck_extractor_gui" screen= ;;
+            # With only the wgpu-native that comes with it.
+            Linux) tar -xzf dist/pck_extractor_gui-*.tar.gz -C packed; app=pck_extractor_gui screen="xvfb-run -a"; sudo rm /usr/local/lib/libwgpu_native.so ;;
+          esac
+          $screen packed/*/"$app" tests/fixtures/tiny.pck &
+          sleep 8
+          kill -0 $!
+          kill $!
       - uses: actions/upload-artifact@v4
         with:
           name: packed-${{ matrix.os }}

@@ -9,7 +9,7 @@ priv struct Visit {
     step: u64 = 0
     since: u64 = 0
     failed: str = ""
-    /// Linux can't take a picture of a window on screen.
+    /// Only macOS can take a picture of a window that is on screen.
     blind: bool = false
 }
 
@@ -169,7 +169,7 @@ pub fn main() -> u8 {
         let r = if shown { ui.app.Runner.open<ui.app.Main, pck_extractor_gui.Msg>() } else { ui.app.Runner.open_headless<ui.app.Main, pck_extractor_gui.Msg>() }
         defer r.close()
         let faces = pck_extractor_gui.load_fonts(mut r, "gui/assets/fonts")
-        let v = Visit { blind: shown && std.os.target_os() == pck_extractor_gui.LINUX }
+        let v = Visit { blind: shown && std.os.target_os() != pck_extractor_gui.MACOS }
         let code = pck_extractor_gui.serve(mut r, mut s, faces, "$out/settings/settings.json", { mut r, mut s => visit(mut v, mut r, mut s, args[0], out) })
         if code == 0 && v.failed == "" && v.step != 12 { v.failed = "the window closed at step ${v.step}" }
         if code == 0 && files_in("$out/converted/flac/long") + files_in("$out/converted/mp3/long") > 0 { v.failed = "closing the window left half a file" }

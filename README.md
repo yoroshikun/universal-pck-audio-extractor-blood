@@ -58,7 +58,7 @@ On x86-64 it needs a processor with AVX2, from about 2013 or later. On Windows i
 [Microsoft Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), which most PCs have.
 `.github/workflows/build.yml` builds and tests every system. Speed was only measured on the Mac.
 
-The desktop app was tested on macOS 27 and on Ubuntu 24.04 for ARM (X11). On Linux it needs glibc 2.38
+The desktop app was tested on macOS 15 and 27, Ubuntu 24.04 (X11) and Windows Server 2025. On Linux it needs glibc 2.38
 or later, a Vulkan driver, and `zenity` or `kdialog` to choose files; files can't be dropped or
 pasted there, only chosen or named when starting it.
 
