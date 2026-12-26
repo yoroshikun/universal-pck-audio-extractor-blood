@@ -51,17 +51,19 @@ jobs:
           set +e
           blood pkg fetch
           clang --version
-          h=$(ls -d "/c/Program Files (x86)/Windows Kits/10/Include/"*/ucrt/wchar.h | tail -1)
-          sed -n '15,60p;225,300p' "$h"
+          kits="/c/Program Files (x86)/Windows Kits/10/Include"
+          grep -c 'intrin.h' "$kits"/*/ucrt/wchar.h
+          ls "/c/Program Files (x86)/Windows Kits/10/Lib"
           pkgs=$(cygpath "$LOCALAPPDATA")/blood/cache/v1/pkgs
           cd "$pkgs"
           f=$(ls */win/desktop_win.c); d=$(dirname "$(dirname "$f")")
-          for extra in "-mavx2" "-march=x86-64-v3" "" "-mavx2 -U__AVX2__" "-mavx2 -D__STDC_WANT_SECURE_LIB__=0"; do
-            flags="-std=c23 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -DCOBJMACROS -I$d $extra"
-            echo "=== [$extra]"
-            clang -E $flags "$f" | grep -c -w -E '__asm__|__asm|_asm|asm'
+          for v in $(ls "$kits"); do
+            flags="-std=c23 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -DCOBJMACROS -I$d -Xmicrosoft-windows-sdk-version $v"
+            echo "=== [$v]"
+            clang -E $flags "$f" > /tmp/pp.i; grep -c -w -E '__asm__|__asm|_asm|asm' /tmp/pp.i; grep -m1 -o 'Include..10[^"]*ucrt' /tmp/pp.i
             clang -c $flags "$f" -o /tmp/x.o 2>&1 | grep -E "error" | head -4
           done
+          winget --version; winget search Microsoft.WindowsSDK --accept-source-agreements | tail -12
           exit 0
       - name: Build
         run: tools/build.sh
