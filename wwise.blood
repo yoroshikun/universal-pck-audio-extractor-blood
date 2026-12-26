@@ -171,6 +171,9 @@ pub fn close_source(mut s: Source) needs { Vorbis, CMemory } {
 
 pub fn Source.done(s: Source) -> bool { s.at >= s.total }
 
+/// How much of it is given out, from 0 to 1.
+pub fn Source.part(s: Source) -> f32 { if s.total == 0 { 1.0 } else { s.at.to_f32() / s.total.to_f32() } }
+
 pub fn Source.channels(s: Source) -> u64 { s.h.channels }
 
 pub fn Source.frames(s: Source) -> u64 { s.total }

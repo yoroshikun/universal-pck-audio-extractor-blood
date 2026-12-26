@@ -1,0 +1,53 @@
+/// What is in a package, without converting it.
+namespace pck_extractor
+
+@derive(Eq, Show)
+pub struct TrackInfo {
+    pub name: str
+    pub codec: str
+    /// All three are 0 if only `vgmstream-cli` knows.
+    pub channels: u64 = 0
+    pub rate: u32 = 0
+    /// How long it plays, loops and fade included.
+    pub ms: u64 = 0
+    /// Why it can't be converted, if that is clear already.
+    pub problem: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PackageInfo {
+    pub bytes: u64
+    pub tracks: Vec<TrackInfo>
+    /// Files left out because they are cut off or have no audio.
+    pub broken: u64
+}
+
+pub fn Codec.label(c: Codec) -> str {
+    match c {
+        .Pcm16 => "PCM"
+        .Ima => "IMA ADPCM"
+        .PtAdpcm(_) => "PtADPCM"
+        .Vorbis => "Vorbis"
+        .Other => "other"
+    }
+}
+
+priv fn look_at(b: [u8], w: Wem) -> TrackInfo {
+    let name = w.name.clone()
+    match try parse_header(b[w.start..w.start + w.len]) {
+        .Ok(h) => if h.codec is .Other { TrackInfo { name, codec: h.codec.label() } } else {
+            TrackInfo { name, codec: h.codec.label(), channels: h.channels, rate: h.rate, ms: h.played() * 1000 / h.rate.to_u64() }
+        }
+        .Err(.NeedsVgmstream(_)) => TrackInfo { name, codec: Codec.Other.label() }
+        .Err(e) => TrackInfo { name, codec: "?", problem: explain(e) }
+    }
+}
+
+/// Lists the tracks of the package at `p.path`, in the order that `Package.skip` counts them.
+pub fn look(p: Package) -> PackageInfo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(p.path))?
+    defer close_map(move data)
+    let b = data.view_of()
+    let s = scan(b, p.name)
+    PackageInfo { bytes: b.len(), tracks: [look_at(b, w) for w in s.wems], broken: s.broken }
+}

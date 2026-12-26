@@ -1,0 +1,103 @@
+/// Draws the window in each of its states to PNG files, on the real GPU but with no window on screen.
+///   blood run pck_extractor_gui.pictures.main -- FOLDER
+namespace pck_extractor_gui.pictures
+
+priv fn track(name: str, codec: str, channels: u64, rate: u32, ms: u64) -> pck_extractor.TrackInfo {
+    pck_extractor.TrackInfo { name: name.clone(), codec: codec.clone(), channels, rate, ms }
+}
+
+/// A made-up list of two packages.
+pub fn sample() -> pck_extractor_gui.Model {
+    let s = pck_extractor_gui.Model { output: "/Users/me/Music/PCK Extractor", drops: true }
+    let music: Vec<pck_extractor.TrackInfo> = []
+    let names: [str; 9] = ["main_theme", "forest_day", "forest_night", "boss_battle", "boss_battle_intro", "harbour", "credits", "menu", "rain_loop"]
+    for i in 0..names.len() { music.push(track(names[i], "Vorbis", 2, 48000, 41000 + i * 23700)) }
+    let voice: Vec<pck_extractor.TrackInfo> = []
+    for i in 0..14u64 { voice.push(track("line_${1000 + i * 37}", if i % 3 == 0 { "IMA ADPCM" } else { "PCM" }, 1, 24000, 900 + i * 640)) }
+    voice.push(pck_extractor.TrackInfo { name: "line_1518", codec: "?", problem: "the file is damaged or not a Wwise file" })
+    s.looking = 1
+    pck_extractor_gui.looked(mut s, pck_extractor_gui.Found { packages: [
+        ("/games/Music.pck", pck_extractor.PackageInfo { bytes: 48_213_004, tracks: music, broken: 0 })
+        ("/games/English(US).pck", pck_extractor.PackageInfo { bytes: 3_904_112, tracks: voice, broken: 0 })
+    ] })
+    s
+}
+
+/// `sample`, part way through a run.
+pub fn running() -> pck_extractor_gui.Model {
+    let s = sample()
+    s.entries[0].wanted[7] = false
+    s.phase = .Running
+    let states: Vec<pck_extractor.TrackState> = []
+    for i in 0..24u64 {
+        states.push(if i == 7 || i == 23 { pck_extractor.TrackState { stage: .Skipped } }
+            else if i < 4 { pck_extractor.TrackState { stage: .Done, part: 1.0 } }
+            else if i < 11 { pck_extractor.TrackState { stage: .Working, part: 0.12 * i.to_f32() - 0.35 } }
+            else { pck_extractor.TrackState {} })
+    }
+    s.states = states
+    s
+}
+
+pub fn finished() -> pck_extractor_gui.Model {
+    let s = running()
+    for i in 0..24u64 {
+        if s.states[i].stage != .Skipped { s.states[i] = pck_extractor.TrackState { stage: .Done, part: 1.0 } }
+    }
+    s.states[3] = pck_extractor.TrackState { stage: .Failed, why: "FLAC or MP3 can't hold this sample rate or channel count" }
+    s.phase = .Ready
+    s.report = .Some(pck_extractor.Report { converted: 21, failed: 1, ms: 4321 })
+    s
+}
+
+/// Names and paths too long for their places.
+pub fn crowded() -> pck_extractor_gui.Model {
+    let s = sample()
+    s.output = "/Volumes/Backup Drive/Projects/Game Audio Archive/2024/extracted music and voices"
+    let long = "sfx_environment_waterfall_large_distant_loop_with_birds_and_wind_variation_03"
+    s.entries[0].name = "$long.streaming"
+    for i in 1..5u64 { s.entries[0].info.tracks[i].name = "${long}_$i" }
+    s.states = [pck_extractor.TrackState { stage: if i == 23 { .Skipped } else { .Done } } for i in 0..24u64]
+    s.states[2] = pck_extractor.TrackState { stage: .Failed, why: "its codec isn't built in, and vgmstream-cli isn't on PATH to decode it" }
+    s.notice = "Can't read or write ${s.output}/flac/$long/${long}_4.flac"
+    s.scroll = 90.0
+    s
+}
+
+/// Every state worth looking at, with its name.
+pub fn states() -> Vec<(str, pck_extractor_gui.Model)> {
+    let hovering = sample()
+    hovering.hovering = true
+    let wrong = pck_extractor_gui.Model { drops: true, notice: "readme.txt isn't a .pck file" }
+    [("empty", pck_extractor_gui.Model { drops: true }), ("wrong", wrong), ("list", sample()), ("hovering", hovering), ("running", running()), ("finished", finished()), ("crowded", crowded())]
+}
+
+/// Draws `s` to `file`. False if there is no GPU to draw with.
+pub fn picture(s: pck_extractor_gui.Model, w: f32, h: f32, fonts: str, file: str) -> bool needs { ui.WindowHost } {
+    let sh = ui.Window.open(w, h, "", .Dark, .Headless { scale: ui.BackingScale.Retina2x })
+    if !sh.is_open() { return false }
+    defer sh.close()
+    let faces = pck_extractor_gui.Faces {}
+    if fonts != "" {
+        for (face, name) in pck_extractor_gui.FONTS { let _ = sh.font(face, std.path.join(fonts, name), 0) }
+        faces = pck_extractor_gui.own_faces()
+    }
+    let m = s.clone()
+    m.height = h
+    let scene = ui.Scene.open<pck_extractor_gui.Msg>(256, w, h)
+    let kind = scene.step_host_with(m, mut sh, { s, mut v => pck_extractor_gui.draw(s, faces, mut v) })
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    sh.screenshot(file)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        for (name, s) in states() {
+            if !picture(s, pck_extractor_gui.WINDOW_W, pck_extractor_gui.WINDOW_H, "gui/assets/fonts", "${args[0]}/$name.png") { return 1 }
+            if !picture(s, pck_extractor_gui.LEAST_W, pck_extractor_gui.LEAST_H, "gui/assets/fonts", "${args[0]}/$name-small.png") { return 1 }
+        }
+        0
+    }
+}

@@ -1,0 +1,24 @@
+/// Files dropped on the window or opened with the program.
+namespace pck_extractor_gui
+
+pub extern service DropSys {
+    fn prepare() -> i32 = "pck_drop_prepare"
+    fn attach(host: u64) -> i32 = "pck_drop_attach"
+    fn hovering() -> i32 = "pck_drop_hovering"
+    fn take(@ptr mut out: [u8], cap: u64) -> u64 = "pck_drop_take"
+    fn fake(@ptr path: [u8], len: u64, opened: i32) -> i32 = "pck_drop_fake"
+}
+
+/// The paths that arrived since the last call.
+priv fn dropped() -> Vec<str> needs { DropSys } {
+    let out: Vec<str> = []
+    let cap: u64 = 32768
+    let room: Vec<u8> = Vec.filled(cap, 0)
+    loop {
+        let n = DropSys.take(mut room, cap)
+        if n == 0 { break }
+        let .Ok(p) = try std.bytes.to_str(room[0..n]) else { continue }
+        out.push(p)
+    }
+    out
+}

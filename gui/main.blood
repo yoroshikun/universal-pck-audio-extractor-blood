@@ -1,0 +1,229 @@
+/// The window and the loop behind it.
+namespace pck_extractor_gui
+
+priv const NO_WINDOW: u8 = 2
+
+/// Where the fonts are: in the app bundle, beside the program, or in the sources it was built from.
+priv fn font_dir() -> str needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(me) = try std.sys.Process.self_path() else { return "" }
+    let .Ok(here) = try std.path.parent_in(std.path.host_flavor(), me) else { return "" }
+    for d in ["../Resources/fonts", "fonts", "../gui/assets/fonts"] {
+        let dir = std.path.join(here, d)
+        let all = true
+        for (_, file) in FONTS { if !(std.sys.Fs.exists(std.path.join(dir, file)) catch { _ => false }) { all = false } }
+        if all { return dir }
+    }
+    ""
+}
+
+/// Asks for files or a folder. Linux has no dialog of its own to call, but its desktops come with one.
+priv fn pick(folder: bool, title: str) -> Vec<str> needs { ui.desktop.Host, std.sys.Process } fails { ui.desktop.Error } {
+    try {
+        let got = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+            title: .Some(title.clone()), can_choose_files: !folder, can_choose_directories: folder
+            allows_multiple: !folder, allowed_extensions: if folder { [] } else { ["pck", "PCK"] }
+        })?
+        got ?? []
+    } catch {
+        ui.desktop.Error.Unsupported => pick_on_linux(folder, title)?
+        e => fail e
+    }
+}
+
+priv fn command_of(argv: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut c, argv[i]) }
+    c
+}
+
+priv fn pick_on_linux(folder: bool, title: str) -> Vec<str> needs { std.sys.Process } fails { ui.desktop.Error } {
+    let zenity: Vec<str> = ["zenity", "--file-selection", "--title=$title"]
+    let kdialog: Vec<str> = ["kdialog", "--title", title.clone()]
+    if folder {
+        zenity.push("--directory")
+        kdialog.push("--getexistingdirectory")
+        kdialog.push(".")
+    } else {
+        for a in ["--multiple", "--separator=\n", "--file-filter=Wwise packages | *.pck *.PCK"] { zenity.push(a.clone()) }
+        for a in ["--multiple", "--separate-output", "--getopenfilename", ".", "*.pck *.PCK"] { kdialog.push(a.clone()) }
+    }
+    for argv in [zenity, kdialog] {
+        try {
+            let r = std.sys.Process.run(command_of(argv))?
+            return [l.clone() for l in r.stdout.split("\n") if l != ""]
+        } catch {
+            // Cancelled.
+            std.sys.Nonzero { .. } => return []
+            // Not installed.
+            std.sys.IoError { .. } => {}
+        }
+    }
+    fail .Failed { message: "install zenity or kdialog to choose files here, or start the program with their paths" }
+}
+
+/// Does what the model asked for. Jobs go to the worker.
+priv fn perform(mut s: Model, move ask: Ask, jobs: std.sync.Channel<Job>, board: Mutex<pck_extractor.Board>, settings: str)
+    needs { ui.desktop.Host, std.sys.Process, std.sys.Fs } {
+    try {
+        match ask {
+            .PickFiles => {
+                let got = pick(false, "Choose .pck files")?
+                offered(mut s, got)
+            }
+            .PickFolder => {
+                let got = pick(true, "Choose a folder with .pck files")?
+                offered(mut s, got)
+            }
+            .PickOutput => {
+                let got = pick(true, "Choose where to save")?
+                if got.len() > 0 { chose_output(mut s, got[0]) }
+            }
+            .Paste => {
+                let got = ui.desktop.clipboard_read_files()?
+                if got.len() == 0 { s.notice = "There are no copied files to paste" }
+                offered(mut s, got)
+            }
+            .Look(paths) => { let _ = jobs.send(.Look(paths.clone())) }
+            .Convert => {
+                board.with { mut b =>
+                    b.stop = false
+                    b.tracks = []
+                }
+                let _ = jobs.send(.Convert { packages: packages_to_convert(s), output: s.output.clone(), config: s.config.clone() })
+            }
+            .Stop => board.with { mut b => b.stop = true }
+            .Reveal(path) => reveal(path)?
+            .Save => remember(mut s, settings)
+        }
+    } catch {
+        ui.desktop.Error.Unsupported => s.notice = "This doesn't work on this system yet"
+        ui.desktop.Error.Failed { message } => s.notice = message.clone()
+        _ => s.notice = "That didn't work"
+    }
+}
+
+priv fn remember(mut s: Model, settings: str) needs { std.sys.Fs } {
+    if !((try save_settings(settings, Saved { output: s.output.clone(), config: s.config.clone() })) is .Ok(_)) {
+        s.notice = "Can't save the settings to $settings"
+    }
+}
+
+priv fn reveal(path: str) needs { ui.desktop.Host, std.sys.Process } fails { ui.desktop.Error } {
+    ui.desktop.reveal_file(path) catch {
+        ui.desktop.Error.Unsupported => {
+            let opened: Option<std.sys.Output> = try std.sys.Process.run(command_of(["xdg-open", path.clone()]))
+            if opened is .None { fail .Failed { message: "The files are in $path" } }
+        }
+        e => fail e
+    }
+}
+
+/// Takes what the worker has sent or shown since the last look.
+priv fn catch_up(mut s: Model, answers: std.sync.Channel<Answer>, board: Mutex<pck_extractor.Board>) -> bool {
+    let news = false
+    if s.phase != .Ready {
+        let now = board.with { mut b => b.tracks.clone() }
+        if now != s.states {
+            s.states = now
+            news = true
+        }
+    }
+    loop {
+        match answers.try_recv() {
+            .Ok(.Looked(f)) => looked(mut s, f)
+            .Ok(.Ended(r)) => ended(mut s, r)
+            .Err(_) => break
+        }
+        news = true
+    }
+    news
+}
+
+priv fn window(s: Model, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "PCK Extractor", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(WINDOW_W, WINDOW_H), min: .Some(ui.app.Size.new(LEAST_W, LEAST_H)) }
+    })
+    sh.on_change { i => .Resized(i.h) }
+    if s.phase != .Ready || s.looking > 0 { sh.every("progress", std.time.millis(50), .Tick) }
+}
+
+/// Everything between two turns of the window: takes news, and does what was asked for. True if there
+/// is something new to draw.
+priv fn tend(mut s: Model, jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, board: Mutex<pck_extractor.Board>, settings: str) -> bool
+    needs { ui.desktop.Host, std.sys.Process, std.sys.Fs, DropSys } {
+    let news = catch_up(mut s, answers, board)
+    let got = dropped()
+    offered(mut s, got)
+    let hovering = DropSys.hovering() == 1
+    let changed = hovering != s.hovering
+    s.hovering = hovering
+    let asks = std.mem.replace(mut s.asks, [])
+    for a in asks { perform(mut s, a.clone(), jobs, board, settings) }
+    news || changed || got.len() > 0 || asks.len() > 0
+}
+
+/// Runs the window until it is closed, or `each`, called after every turn, says to stop.
+@inline
+pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Model, faces: Faces, settings: str, each: |mut ui.app.Runner<ui.app.Main, Msg>, mut Model| -> bool) -> u8
+    needs {
+        ui.WindowHost, ui.desktop.Host, DropSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks
+        pck_extractor.Vorbis, pck_extractor.CMemory, pck_extractor.Lame
+    } {
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let answers = std.sync.Channel.unbounded<Answer>()
+    let board = Mutex.new(pck_extractor.Board {})
+    defer {
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move answers)
+        let _ = Mutex.into_inner(move board)
+    }
+    let code: u8 = 0
+    let first = true
+    scope {
+        let worker = fork { work(jobs, answers, board) }
+        while r.next(mut s, window, { _, s, mut v => draw(s, faces, mut v) }, update) {
+            if first {
+                first = false
+                if !r.is_open(ui.app.MAIN) {
+                    code = NO_WINDOW
+                    break
+                }
+                s.drops = s.drops && DropSys.attach(r.window_handle(ui.app.MAIN)) == 1
+                r.invalidate_all()
+            }
+            if tend(mut s, jobs, answers, board, settings) { r.invalidate_all() }
+            if !each(mut r, mut s) { break }
+        }
+        // A closed window stops the run. What is done stays, and half-written files go.
+        board.with { mut b => b.stop = true }
+        jobs.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    code
+}
+
+/// Loads the fonts that come with the program.
+pub fn load_fonts(mut r: ui.app.Runner<ui.app.Main, Msg>, dir: str) -> Faces needs { ui.WindowHost } {
+    if dir == "" { return Faces {} }
+    for (face, file) in FONTS { r.font(face, std.path.join(dir, file)) }
+    own_faces()
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, DropSys
+        pck_extractor.Vorbis, pck_extractor.CMemory, pck_extractor.Lame
+    } {
+        let settings = settings_file()
+        let saved = load_settings(settings)
+        let s = Model { home: home(), config: saved.config.clone(), output: if saved.output == "" { usual_output() } else { saved.output.clone() } }
+        s.drops = DropSys.prepare() == 1
+        offered(mut s, std.os.args())
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let faces = load_fonts(mut r, font_dir())
+        let code = serve(mut r, mut s, faces, settings, { mut _r, mut _s => true })
+        if code == NO_WINDOW { std.sys.Stdio.eprintln("pck_extractor_gui: can't open a window") }
+        code
+    }
+}

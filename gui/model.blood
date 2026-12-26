@@ -1,0 +1,541 @@
+/// What the window shows, and how each click changes it. Nothing here touches the system: what a
+/// click needs done goes to `Model.asks`, for `main.blood` to do.
+namespace pck_extractor_gui
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    ChooseFiles
+    ChooseFolder
+    Paste
+    ChooseOutput
+    Clear
+    Remove(u64)
+    /// Hides or shows a package's tracks.
+    Fold(u64)
+    WantPackage(u64)
+    WantTrack(u64, u64)
+    ScrollBy(f32)
+    ScrollTo(f32)
+    /// The window's new height.
+    Resized(f32)
+    Flac
+    FlacRate(u32)
+    FlacDepth(u32)
+    Mp3
+    Mp3Rate(u32)
+    Mp3Bits(u32)
+    Wav
+    Start
+    Stop
+    Reveal
+    /// Time to see how far the work is.
+    Tick
+}
+
+/// Something to do outside the model.
+@derive(Eq, Show)
+pub enum Ask {
+    PickFiles
+    PickFolder
+    PickOutput
+    Paste
+    /// List what is in these files and folders.
+    Look(Vec<str>)
+    Convert
+    Stop
+    Reveal(str)
+    /// Remember the settings.
+    Save
+}
+
+/// A package in the list.
+@derive(Eq, Show)
+pub struct Entry {
+    pub path: str
+    /// Unlike any other in the list. Its tracks go to a folder of this name.
+    pub name: str
+    pub info: pck_extractor.PackageInfo
+    pub wanted: Vec<bool>
+    pub folded: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Row {
+    Package(u64)
+    Track(u64, u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Ready
+    Running
+    /// Asked to stop, and finishing up.
+    Stopping
+}
+
+@derive(Eq, Show)
+pub struct Model {
+    pub entries: Vec<Entry> = []
+    /// The lines of the list.
+    pub rows: Vec<Row> = []
+    pub config: pck_extractor.Config = pck_extractor.Config {}
+    pub output: str = ""
+    /// The user's home folder.
+    pub home: str = ""
+    pub scroll: f32 = 0.0
+    pub height: f32 = WINDOW_H
+    /// Files held over the window.
+    pub hovering: bool = false
+    /// Whether the window takes dropped files.
+    pub drops: bool = false
+    /// How many `Look`s aren't answered.
+    pub looking: u64 = 0
+    pub phase: Phase = .Ready
+    /// How far each track is, over all packages in order. Empty before the first run, and once the
+    /// list changes after one.
+    pub states: Vec<pck_extractor.TrackState> = []
+    pub report: Option<pck_extractor.Report> = .None
+    /// Something that went wrong, to tell the user.
+    pub notice: str = ""
+    pub asks: Vec<Ask> = []
+}
+
+pub const WINDOW_W: f32 = 1000.0
+pub const WINDOW_H: f32 = 680.0
+/// The smallest the window gets.
+pub const LEAST_W: f32 = 860.0
+pub const LEAST_H: f32 = 520.0
+pub const HEAD_H: f32 = 64.0
+pub const FOOT_H: f32 = 84.0
+pub const ROW_H: f32 = 34.0
+
+/// The list's height in a window `h` high.
+pub fn list_height(h: f32) -> f32 { h - HEAD_H - FOOT_H }
+
+priv fn furthest(s: Model) -> f32 {
+    let over = s.rows.len().to_f32() * ROW_H - list_height(s.height)
+    if over > 0.0 { over } else { 0.0 }
+}
+
+priv fn scroll_to(mut s: Model, y: f32) {
+    let most = furthest(s)
+    s.scroll = if y < 0.0 { 0.0 } else if y > most { most } else { y }
+}
+
+priv fn lay_rows(mut s: Model) {
+    let rows: Vec<Row> = []
+    for p in 0..s.entries.len() {
+        rows.push(.Package(p))
+        if s.entries[p].folded { continue }
+        for t in 0..s.entries[p].wanted.len() { rows.push(.Track(p, t)) }
+    }
+    s.rows = rows
+    let y = s.scroll
+    scroll_to(mut s, y)
+}
+
+/// The place of package `p`'s first track in `Model.states`.
+pub fn first_track(s: Model, p: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..p { n += s.entries[i].wanted.len() }
+    n
+}
+
+pub fn wanted_in(e: Entry) -> u64 {
+    let n: u64 = 0
+    for w in e.wanted { if w { n += 1 } }
+    n
+}
+
+pub fn wanted_tracks(s: Model) -> u64 {
+    let n: u64 = 0
+    for e in s.entries { n += wanted_in(e) }
+    n
+}
+
+pub fn has_format(c: pck_extractor.Config) -> bool { c.flac.encode || c.mp3.encode || !c.cleanup }
+
+pub fn can_start(s: Model) -> bool {
+    s.phase == .Ready && s.looking == 0 && wanted_tracks(s) > 0 && has_format(s.config)
+}
+
+/// How much of the run is done, from 0 to 1, going by how long the tracks play.
+pub fn progress(s: Model) -> f32 {
+    let all: f64 = 0.0
+    let done: f64 = 0.0
+    let id: u64 = 0
+    for e in s.entries {
+        for t in 0..e.wanted.len() {
+            if id >= s.states.len() { return 0.0 }
+            let st = s.states[id].stage
+            id += 1
+            if !e.wanted[t] { continue }
+            // Tracks of unknown length count as ten seconds.
+            let ms = if e.info.tracks[t].ms == 0 { 10000.0 } else { e.info.tracks[t].ms.to_f64() }
+            all += ms
+            done += ms * (if st == .Waiting { 0.0 } else if st == .Working { s.states[id - 1].part.to_f64() } else { 1.0 })
+        }
+    }
+    if all > 0.0 { (done / all).to_f32() } else { 0.0 }
+}
+
+/// Tracks of package `p` that are through, whether that went well or not.
+pub fn finished_in(s: Model, p: u64) -> u64 {
+    let first = first_track(s, p)
+    let n: u64 = 0
+    for t in 0..s.entries[p].wanted.len() {
+        if first + t < s.states.len() && (s.states[first + t].stage == .Done || s.states[first + t].stage == .Failed) { n += 1 }
+    }
+    n
+}
+
+/// Forgets the last run: what it says no longer fits the list.
+priv fn forget_run(mut s: Model) {
+    s.states = []
+    s.report = .None
+}
+
+/// What the engine is asked to convert. Packages keep their places, so that `Board.tracks` lines up
+/// with the list.
+pub fn packages_to_convert(s: Model) -> Vec<pck_extractor.Package> {
+    let out: Vec<pck_extractor.Package> = []
+    for e in s.entries {
+        let skip: Vec<u64> = []
+        for t in 0..e.wanted.len() { if !e.wanted[t] { skip.push(t) } }
+        out.push(pck_extractor.Package { path: e.path.clone(), name: e.name.clone(), skip })
+    }
+    out
+}
+
+/// Files or folders were dropped, pasted or chosen.
+pub fn offered(mut s: Model, paths: Vec<str>) {
+    if paths.len() == 0 { return }
+    if s.phase != .Ready {
+        s.notice = "Wait for the conversion to finish before adding more"
+        return
+    }
+    s.notice = ""
+    s.looking += 1
+    s.asks.push(.Look(paths.clone()))
+}
+
+/// What a `Look` found.
+@derive(Eq, Show)
+pub struct Found {
+    pub packages: Vec<(str, pck_extractor.PackageInfo)> = []
+    /// What couldn't be added, a line each.
+    pub problems: Vec<str> = []
+}
+
+pub fn looked(mut s: Model, f: Found) {
+    if s.looking > 0 { s.looking -= 1 }
+    let again: u64 = 0
+    let added: u64 = 0
+    for (path, info) in f.packages {
+        if s.entries.view_of().any({ e => e.path == path }) {
+            again += 1
+            continue
+        }
+        let wanted: Vec<bool> = [t.problem == "" for t in info.tracks]
+        s.entries.push(Entry { path: path.clone(), name: "", info: info.clone(), wanted })
+        added += 1
+    }
+    s.notice = if f.problems.len() == 1 { f.problems[0].clone() }
+        else if f.problems.len() > 1 { "${f.problems[0]}, and ${f.problems.len() - 1} more" }
+        else if added == 0 && again > 0 { "${if again == 1 { "That package is" } else { "Those packages are" }} already in the list" }
+        else { "" }
+    if added > 0 {
+        // A long list is easier to take in folded.
+        if s.entries.len() > 1 && s.entries.len() - added == 0 && total_tracks(s) > 200 {
+            for e in mut s.entries { e.folded = true }
+        }
+        forget_run(mut s)
+        name_entries(mut s)
+        lay_rows(mut s)
+    }
+}
+
+pub fn total_tracks(s: Model) -> u64 {
+    let n: u64 = 0
+    for e in s.entries { n += e.wanted.len() }
+    n
+}
+
+priv fn name_entries(mut s: Model) {
+    let named: Vec<pck_extractor.Package> = []
+    for e in s.entries {
+        let file = std.path.file_name(e.path) catch { _ => e.path.clone() }
+        named.push(pck_extractor.Package { path: "", name: pck_extractor.package_name(file) })
+    }
+    pck_extractor.separate_names(mut named)
+    for i in 0..named.len() { s.entries[i].name = named[i].name.clone() }
+}
+
+/// The run is over, or couldn't start.
+pub fn ended(mut s: Model, r: Result<pck_extractor.Report, str>) {
+    s.phase = .Ready
+    match r {
+        .Ok(report) => s.report = .Some(report.clone())
+        .Err(why) => {
+            forget_run(mut s)
+            s.notice = why.clone()
+        }
+    }
+}
+
+priv fn change_settings(mut s: Model) {
+    s.asks.push(.Save)
+    s.notice = ""
+    forget_run(mut s)
+}
+
+pub fn update(mut s: Model, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    let idle = s.phase == .Ready
+    match msg {
+        .Tick => {}
+        .Resized(h) => {
+            s.height = h
+            let y = s.scroll
+            scroll_to(mut s, y)
+        }
+        .ScrollBy(dy) => {
+            let y = s.scroll + dy
+            scroll_to(mut s, y)
+        }
+        .ScrollTo(y) => scroll_to(mut s, y)
+        .Fold(p) => if p < s.entries.len() {
+            s.entries[p].folded = !s.entries[p].folded
+            lay_rows(mut s)
+        }
+        .Stop => if s.phase == .Running {
+            s.phase = .Stopping
+            s.asks.push(.Stop)
+        }
+        .Reveal => if s.output != "" { s.asks.push(.Reveal(s.output.clone())) }
+        // The rest would change what is being converted.
+        _ => if idle { change(mut s, msg) }
+    }
+}
+
+priv fn change(mut s: Model, msg: Msg) {
+    match msg {
+        .ChooseFiles => s.asks.push(.PickFiles)
+        .ChooseFolder => s.asks.push(.PickFolder)
+        .ChooseOutput => s.asks.push(.PickOutput)
+        .Paste => s.asks.push(.Paste)
+        .Clear => {
+            s.entries = []
+            s.notice = ""
+            forget_run(mut s)
+            lay_rows(mut s)
+        }
+        .Remove(p) => if p < s.entries.len() {
+            let _ = try s.entries.remove(p)
+            forget_run(mut s)
+            name_entries(mut s)
+            lay_rows(mut s)
+        }
+        .WantPackage(p) => if p < s.entries.len() {
+            let on = wanted_in(s.entries[p]) == 0
+            for t in 0..s.entries[p].wanted.len() {
+                s.entries[p].wanted[t] = on && s.entries[p].info.tracks[t].problem == ""
+            }
+            forget_run(mut s)
+        }
+        .WantTrack(p, t) => if p < s.entries.len() && t < s.entries[p].wanted.len() && s.entries[p].info.tracks[t].problem == "" {
+            s.entries[p].wanted[t] = !s.entries[p].wanted[t]
+            forget_run(mut s)
+        }
+        .Flac => {
+            s.config.flac.encode = !s.config.flac.encode
+            change_settings(mut s)
+        }
+        .FlacRate(r) => {
+            s.config.flac.sample_rate = r
+            change_settings(mut s)
+        }
+        .FlacDepth(b) => {
+            s.config.flac.bit_depth = b
+            change_settings(mut s)
+        }
+        .Mp3 => {
+            s.config.mp3.encode = !s.config.mp3.encode
+            change_settings(mut s)
+        }
+        .Mp3Rate(r) => {
+            s.config.mp3.sample_rate = r
+            change_settings(mut s)
+        }
+        .Mp3Bits(b) => {
+            s.config.mp3.bit_rate = b
+            change_settings(mut s)
+        }
+        .Wav => {
+            s.config.cleanup = !s.config.cleanup
+            change_settings(mut s)
+        }
+        .Start => if can_start(s) {
+            s.notice = ""
+            forget_run(mut s)
+            s.phase = .Running
+            s.asks.push(.Convert)
+        }
+        _ => {}
+    }
+}
+
+/// A new folder to save to.
+pub fn chose_output(mut s: Model, path: str) {
+    s.output = path.clone()
+    change_settings(mut s)
+}
+
+// Wording.
+
+/// How many bytes the letter that starts with `b` has, and how many columns it takes. Chinese, Japanese
+/// and Korean letters are twice as wide; they start at U+2E80.
+priv fn letter(b: u8) -> (u64, u64) {
+    (if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }, if b >= 0xe3 { 2 } else { 1 })
+}
+
+/// `text` with its middle left out if it is wider than `room` letters: names tend to differ at the end.
+pub fn fit(text: str, room: u64) -> str {
+    let at: Vec<u64> = []
+    let wide: Vec<u64> = []
+    let all: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let (bytes, w) = letter(text.byte(i))
+        at.push(i)
+        wide.push(w)
+        all += w
+        i += bytes
+    }
+    if all <= room || at.len() < 3 { return text.clone() }
+    let left: u64 = 0
+    let right = at.len()
+    let used: u64 = 1
+    while left < right && used + wide[left] <= room {
+        used += wide[left]
+        left += 1
+        if left >= right || used + wide[right - 1] > room { break }
+        right -= 1
+        used += wide[right]
+    }
+    let head: str = text[0..if left < at.len() { at[left] } else { text.len() }]
+    let tail: str = if right < at.len() { text[at[right]..text.len()] } else { "" }
+    "$head…$tail"
+}
+
+/// `text` in lines of at most `room` letters, broken after a space or a slash where it can be.
+priv fn break_lines(text: str, room: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let i = from
+        let used: u64 = 0
+        let good: u64 = 0
+        while i < text.len() {
+            let (bytes, w) = letter(text.byte(i))
+            if used + w > room { break }
+            used += w
+            i += bytes
+            let b = text.byte(i - 1)
+            // Not so early that the line is mostly empty.
+            if used * 2 > room && (b == ' ' || b == '/' || b == 92) { good = i }
+        }
+        let cut = if i >= text.len() || good == 0 { i } else { good }
+        lines.push(text[from..cut].clone())
+        from = cut
+    }
+    lines
+}
+
+/// `text` in at most `most` lines of `room` letters, with its middle left out if that isn't enough.
+pub fn wrap(text: str, room: u64, most: u64) -> Vec<str> {
+    if room < 8 { return [] }
+    if most == 1 { return [fit(text, room)] }
+    let lines = break_lines(text, room)
+    let letters = room * most
+    while lines.len() > most && letters > room {
+        letters -= room / 4
+        lines = break_lines(fit(text, letters), room)
+    }
+    lines
+}
+
+/// `path` the way people write it: `~` for the home folder.
+pub fn short_path(path: str, home: str) -> str {
+    if home != "" && path.starts_with(home) && (path.len() == home.len() || path.byte(home.len()) == '/') {
+        "~${path[home.len()..path.len()]}"
+    } else { path.clone() }
+}
+
+pub fn count(n: u64, one: str) -> str { "$n $one${if n == 1 { "" } else { "s" }}" }
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `3:07`, or `1:02:03`. Rounded to the nearest second, but never down to nothing.
+pub fn clock(ms: u64) -> str {
+    let s = if ms > 0 && ms < 1000 { 1 } else { (ms + 500) / 1000 }
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${s / 60}:${two(s % 60)}" }
+}
+
+pub fn size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let units: [str; 4] = ["KB", "MB", "GB", "TB"]
+    let u: u64 = 0
+    let tenths = bytes / 100
+    while tenths >= 10000 && u < 3 {
+        tenths /= 1000
+        u += 1
+    }
+    let unit = units[u]
+    if tenths >= 1000 { "${tenths / 10} $unit" } else { "${tenths / 10}.${tenths % 10} $unit" }
+}
+
+pub fn rate(hz: u32) -> str {
+    if hz % 1000 == 0 { "${hz / 1000} kHz" } else { "${hz / 1000}.${hz % 1000 / 100} kHz" }
+}
+
+pub fn channels(n: u64) -> str {
+    match n {
+        0 => ""
+        1 => "mono"
+        2 => "stereo"
+        6 => "5.1"
+        8 => "7.1"
+        _ => "$n ch"
+    }
+}
+
+priv fn seconds(ms: u64) -> str {
+    if ms < 60000 { "${ms / 1000}.${ms % 1000 / 100} s" } else { clock(ms) }
+}
+
+/// The line in the footer.
+pub fn status(s: Model) -> str {
+    match s.phase {
+        .Stopping => return "Stopping"
+        .Running => {
+            let done: u64 = 0
+            for p in 0..s.entries.len() { done += finished_in(s, p) }
+            return "$done of ${count(wanted_tracks(s), "track")}"
+        }
+        .Ready => {}
+    }
+    if s.looking > 0 { return "Reading" }
+    if s.report is .Some(r) {
+        if r.cancelled > 0 { return "Stopped after ${count(r.converted, "track")}" }
+        let t = "${count(r.converted, "track")} converted in ${seconds(r.ms)}"
+        return if r.failed > 0 { "$t, ${r.failed} failed" } else { t }
+    }
+    let n = wanted_tracks(s)
+    if n == 0 { return "No tracks chosen" }
+    if !has_format(s.config) { return "Choose a format" }
+    let ms: u64 = 0
+    for e in s.entries {
+        for t in 0..e.wanted.len() { if e.wanted[t] { ms += e.info.tracks[t].ms } }
+    }
+    "${count(n, "track")}, ${clock(ms)} of audio"
+}
