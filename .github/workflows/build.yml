@@ -45,9 +45,6 @@ jobs:
           sudo apt-get install -y -qq clang-19 unzip xvfb mesa-vulkan-drivers libwayland-dev libxkbcommon-dev \
             libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev
           sudo tools/install_wgpu.sh
-      - name: Install an older Windows SDK for the desktop app
-        if: runner.os == 'Windows'
-        run: winget install --id Microsoft.WindowsSDK.10.0.22621 --exact --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
       - name: Build
         run: tools/build.sh
       - name: Test
