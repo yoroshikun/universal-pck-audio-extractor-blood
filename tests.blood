@@ -326,3 +326,140 @@ test "packages with the same name get their own folders" {
     assert p[1].name == "x (2)"
     assert p[2].name == "y"
 }
+
+test "broken files are counted in words" {
+    assert broken_note(1) == "left out 1 file that is cut off or has no audio"
+    assert broken_note(3) == "left out 3 files that are cut off or have no audio"
+}
+
+test "packages are known by their name" {
+    assert is_package("a.pck") && is_package("A.PCK")
+    assert !is_package(".pck") && !is_package("a.pck.txt") && !is_package("pck") && !is_package("")
+    assert package_name("Music.v2.pck") == "Music.v2"
+}
+
+test "looking at a package finds what a run converts" {
+    provide { std.sys.Host } {
+        let seen: u64 = 0
+        for name in ["bigendian", "codecs", "loops", "surround", "tiny"] {
+            let info = look(fixture(name))?
+            assert info.broken == 0 && info.bytes > 0
+            for t in info.tracks {
+                assert t.problem == "" && t.codec != "other" && t.channels > 0 && t.rate > 0
+                assert t.name.starts_with("${name}_")
+                seen += 1
+            }
+        }
+        assert seen == 26
+        let missing = try look(Package { path: "tests/fixtures/none.pck", name: "none" })
+        assert missing.is_err()
+    }
+}
+
+priv fn seen_tracks(board: Mutex<Board>) -> Vec<TrackState> { board.with { mut b => b.tracks.clone() } }
+
+priv fn fixture(name: str) -> Package { Package { path: "tests/fixtures/$name.pck", name: name.clone() } }
+
+test "a run reports each track, and leaves out the ones not wanted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Vorbis, CMemory, Lame } {
+        let dir = std.r#test.TempDir.with_prefix("pck_extractor")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let top: str = dir.path().clone()
+        let at = Places { processing: "$top/work", output: "$top/out" }
+        let c = Config {}
+        c.mp3.encode = false
+        let loops = fixture("loops")
+        loops.skip = [0]
+        let board = Mutex.new(Board {})
+        defer { let _ = Mutex.into_inner(move board) }
+        assert seen_tracks(board).len() == 0
+        let r = run([loops, fixture("tiny")], at, c, board)?
+        let states = seen_tracks(board)
+        let total = look(fixture("loops"))?.tracks.len() + look(fixture("tiny"))?.tracks.len()
+        assert states.len() == total
+        assert states[0].stage == .Skipped
+        for i in 1..total { assert states[i] == TrackState { stage: .Done, part: 1.0 } }
+        assert r.converted == total - 1 && r.failed == 0 && r.cancelled == 0 && r.warnings.len() == 0
+        let written = std.sys.Fs.list("$top/out/flac/loops")?.len() + std.sys.Fs.list("$top/out/flac/tiny")?.len()
+        assert written == total - 1
+        // Only what was asked for.
+        assert !std.sys.Fs.exists("$top/out/mp3")? && !std.sys.Fs.exists("$top/out/wav")?
+    }
+}
+
+test "a stopped run writes nothing and says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Vorbis, CMemory, Lame } {
+        let dir = std.r#test.TempDir.with_prefix("pck_extractor")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let top: str = dir.path().clone()
+        let board = Mutex.new(Board {})
+        defer { let _ = Mutex.into_inner(move board) }
+        board.with { mut b => b.stop = true }
+        let r = run([fixture("codecs")], Places { processing: "$top/work", output: "$top/out" }, Config {}, board)?
+        assert r.converted == 0 && r.failed == 0 && r.cancelled == seen_tracks(board).len()
+        for t in seen_tracks(board) { assert t.stage == .Skipped }
+        assert std.sys.Fs.list("$top/out/flac/codecs")?.len() == 0
+        assert std.sys.Fs.list("$top/out/mp3/codecs")?.len() == 0
+    }
+}
+
+test "a track that is stopped halfway leaves no file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Vorbis, CMemory, Lame } {
+        let dir = std.r#test.TempDir.with_prefix("pck_extractor")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let top: str = dir.path().clone()
+        // Ten minutes, so that it can't be done before the stop.
+        let rate: u32 = 48000
+        let frames = rate.to_u64() * 600
+        let wem = wav_header(rate, 2, frames)
+        wem.resize_u8(44 + frames * 4, 7)
+        std.sys.Fs.write("$top/long.pck", wem)?
+        let board = Mutex.new(Board {})
+        defer { let _ = Mutex.into_inner(move board) }
+        let r = Report {}
+        scope {
+            let work = fork { run_long(top, board) }
+            // Until it is under way.
+            for _ in 0..2000u64 {
+                let now = seen_tracks(board)
+                if now.len() == 1 && now[0].part > 0.0 { break }
+                let _ = try std.tasks.sleep(std.time.millis(1))
+            }
+            board.with { mut b => b.stop = true }
+            r = std.tasks.Task.join_ok(move work)
+        }
+        assert r.cancelled == 1 && r.converted == 0
+        assert std.sys.Fs.list("$top/out/flac/long")?.len() == 0
+        assert std.sys.Fs.list("$top/out/mp3/long")?.len() == 0
+    }
+}
+
+priv fn run_long(top: str, board: Mutex<Board>) -> Report
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Vorbis, CMemory, Lame } {
+    let at = Places { processing: "$top/work", output: "$top/out" }
+    run([Package { path: "$top/long.pck", name: "long" }], at, Config {}, board) catch { _ => Report {} }
+}
+
+test "a damaged track fails alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Vorbis, CMemory, Lame } {
+        let dir = std.r#test.TempDir.with_prefix("pck_extractor")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let top: str = dir.path().clone()
+        // A good track, then one with no channels.
+        let good = encode_wav(Pcm { rate: 44100, channels: [tone(44100, 5000)] })
+        let bad = good.clone()
+        bad[22] = 0
+        good.append_copy(bad)
+        std.sys.Fs.write("$top/mixed.pck", good)?
+        let p = Package { path: "$top/mixed.pck", name: "mixed" }
+        let info = look(p)?
+        assert info.tracks.len() == 2
+        assert info.tracks[0].problem == "" && info.tracks[1].problem != ""
+        let board = Mutex.new(Board {})
+        defer { let _ = Mutex.into_inner(move board) }
+        let r = run([p], Places { processing: "$top/work", output: "$top/out" }, Config {}, board)?
+        assert r.converted == 1 && r.failed == 1 && r.warnings.len() == 1
+        assert seen_tracks(board)[1].stage == .Failed && seen_tracks(board)[1].why != ""
+        assert std.sys.Fs.list("$top/out/flac/mixed")?.len() == 1
+    }
+}

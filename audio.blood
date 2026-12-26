@@ -20,6 +20,8 @@ pub enum AudioError {
     BadOutput
     /// LAME or libvorbis refused.
     Codec
+    /// The run was stopped.
+    Cancelled
 }
 
 @derive(Copy, Eq, Show)

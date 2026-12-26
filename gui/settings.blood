@@ -1,0 +1,56 @@
+/// The settings, kept between runs of the program.
+namespace pck_extractor_gui
+
+@derive(std.Json, Eq, Show)
+pub struct Saved {
+    pub output: str = ""
+    pub config: pck_extractor.Config = pck_extractor.Config {}
+}
+
+/// Reads saved settings. Anything unusable is as if it weren't there.
+pub fn parse_saved(text: str) -> Saved {
+    let .Ok(s) = try std.json.decode<Saved>(text) else { return Saved {} }
+    if pck_extractor.parse_config(std.json.encode(s.config)) is .Ok(c) {
+        Saved { output: s.output.clone(), config: c.clone() }
+    } else {
+        Saved { output: s.output.clone() }
+    }
+}
+
+priv fn variable(name: str) -> str needs { std.sys.Env } { std.os.env(name) catch { _ => "" } }
+
+priv fn home() -> str needs { std.sys.Env } {
+    if std.os.target_os() == WINDOWS { variable("USERPROFILE") } else { variable("HOME") }
+}
+
+pub const LINUX: u8 = 0
+pub const MACOS: u8 = 1
+pub const WINDOWS: u8 = 2
+
+/// Where the settings file is, or nothing if there is no telling.
+pub fn settings_file() -> str needs { std.sys.Env } {
+    let os = std.os.target_os()
+    let dir = if os == WINDOWS { variable("APPDATA") }
+        else if os == MACOS { if home() == "" { "" } else { "${home()}/Library/Application Support" } }
+        else if variable("XDG_CONFIG_HOME") != "" { variable("XDG_CONFIG_HOME") }
+        else if home() == "" { "" } else { "${home()}/.config" }
+    if dir == "" { "" } else { std.path.join(std.path.join(dir, "pck_extractor"), "settings.json") }
+}
+
+/// Where converted files go until the user picks another folder.
+pub fn usual_output() -> str needs { std.sys.Env } {
+    if home() == "" { "" } else { std.path.join(std.path.join(home(), "Music"), "PCK Extractor") }
+}
+
+pub fn load_settings(file: str) -> Saved needs { std.sys.Fs } {
+    if file == "" { return Saved {} }
+    let text: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(text) = text else { return Saved {} }
+    parse_saved(text)
+}
+
+pub fn save_settings(file: str, s: Saved) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file == "" { return }
+    std.sys.Fs.make_dir_all(file[0..file.len() - "settings.json".len() - 1])?
+    std.sys.Fs.write(file, std.bytes.of_str(std.json.encode(s)))?
+}

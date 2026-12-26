@@ -1,0 +1,2 @@
+/// The command-line program (this folder) and the desktop app (`gui`), which share the engine.
+Workspace { members: [".", "gui"] }

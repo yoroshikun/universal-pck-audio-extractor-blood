@@ -1,0 +1,72 @@
+/// The slow work, on a thread of its own so that the window stays live.
+namespace pck_extractor_gui
+
+@derive(Eq, Show)
+pub enum Job {
+    Look(Vec<str>)
+    Convert { packages: Vec<pck_extractor.Package>, output: str, config: pck_extractor.Config }
+}
+
+@derive(Eq, Show)
+pub enum Answer {
+    Looked(Found)
+    Ended(Result<pck_extractor.Report, str>)
+}
+
+priv fn file_of(path: str) -> str { std.path.file_name(path) catch { _ => path.clone() } }
+
+/// Lists what is in `paths`: packages, and folders with packages anywhere inside.
+pub fn look_in(paths: Vec<str>) -> Found needs { std.sys.Fs } {
+    let f = Found {}
+    for path in paths {
+        let found: Vec<pck_extractor.Package> = []
+        try {
+            if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir {
+                pck_extractor.find_packages(path, mut found)?
+                if found.len() == 0 { f.problems.push("There are no .pck files in ${file_of(path)}") }
+            } else if pck_extractor.is_package(path) {
+                found.push(pck_extractor.Package { path: path.clone(), name: file_of(path) })
+            } else {
+                f.problems.push("${file_of(path)} isn't a .pck file")
+            }
+        } catch { std.sys.IoError { .. } => f.problems.push("Can't open ${file_of(path)}") }
+        for p in found {
+            try {
+                let info = pck_extractor.look(p)?
+                if info.tracks.len() == 0 { f.problems.push("${file_of(p.path)} has no audio in it") }
+                else { f.packages.push((p.path.clone(), info)) }
+            } catch { std.sys.IoError { .. } => f.problems.push("Can't read ${file_of(p.path)}") }
+        }
+    }
+    f
+}
+
+/// Converts, with the files in between in a folder of our own that is gone afterwards.
+pub fn convert_to(packages: Vec<pck_extractor.Package>, output: str, c: pck_extractor.Config, board: Mutex<pck_extractor.Board>)
+    -> Result<pck_extractor.Report, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, pck_extractor.Vorbis, pck_extractor.CMemory, pck_extractor.Lame } {
+    let work = std.path.join(output, ".pck-extractor-${std.sys.Clock.now()}")
+    let r = try pck_extractor.run(packages, pck_extractor.Places { processing: work.clone(), output: output.clone() }, c, board)
+    let _ = try std.sys.Fs.remove_tree(work)
+    match r {
+        .Ok(report) => .Ok(report)
+        .Err(std.sys.IoError { path, .. }) => .Err("Can't read or write $path")
+    }
+}
+
+priv fn do_job(job: Job, board: Mutex<pck_extractor.Board>) -> Answer
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, pck_extractor.Vorbis, pck_extractor.CMemory, pck_extractor.Lame } {
+    match job {
+        .Look(paths) => .Looked(look_in(paths))
+        .Convert { packages, output, config } => .Ended(convert_to(packages, output, config, board))
+    }
+}
+
+/// Does jobs until `jobs` is closed.
+priv fn work(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, board: Mutex<pck_extractor.Board>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, pck_extractor.Vorbis, pck_extractor.CMemory, pck_extractor.Lame } {
+    loop {
+        let .Ok(job) = try jobs.recv() else { break }
+        let _ = answers.send(do_job(job, board))
+    }
+}

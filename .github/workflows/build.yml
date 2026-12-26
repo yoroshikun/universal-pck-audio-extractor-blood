@@ -1,4 +1,5 @@
-# Builds, tests and packs the program on every system it supports.
+# Builds, tests and packs both programs on every system they support. A tag such as v0.3.0 also makes a
+# draft release of the results.
 name: build
 on:
   push:
@@ -18,7 +19,7 @@ jobs:
           - { os: ubuntu-24.04-arm, blood: linux-arm64.tar.gz }
           - { os: windows-2025, blood: windows-x86_64.zip }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -37,10 +38,26 @@ jobs:
           bin=$(dirname "$(find "$PWD" -maxdepth 2 \( -name blood -o -name blood.exe \) -type f | head -1)")
           if command -v cygpath >/dev/null; then bin=$(cygpath -w "$bin"); fi
           echo "$bin" >> "$GITHUB_PATH"
+      - name: Install what the desktop app needs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-19 unzip xvfb mesa-vulkan-drivers libwayland-dev libxkbcommon-dev \
+            libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev
+          sudo tools/install_wgpu.sh
       - name: Build
         run: tools/build.sh
       - name: Test
-        run: blood test
+        run: tools/test.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures-${{ matrix.os }}
+          path: build/visit/*.png
+          if-no-files-found: ignore
+      - name: Test on screen
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then DRIVE=--window xvfb-run -a tools/test.sh; else DRIVE=--window tools/test.sh; fi
       - name: Convert the fixtures
         run: |
           mkdir -p run/input
@@ -51,8 +68,44 @@ jobs:
           test "$(find run/output/mp3 -name '*.mp3' | wc -l)" -eq 26
       - name: Pack
         run: tools/package.sh
+      - name: Start the packed app
+        run: |
+          mkdir packed
+          case $RUNNER_OS in
+            Windows) /c/Windows/System32/tar.exe -xf dist/pck_extractor_gui-*.zip -C packed; app=pck_extractor_gui.exe screen= ;;
+            macOS) ditto -x -k dist/pck_extractor_gui-*.zip packed; app="PCK Extractor.app/Contents/MacOS/pck_extractor_gui" screen= ;;
+            # With only the wgpu-native that comes with it.
+            Linux) tar -xzf dist/pck_extractor_gui-*.tar.gz -C packed; app=pck_extractor_gui screen="xvfb-run -a"; sudo rm /usr/local/lib/libwgpu_native.so ;;
+          esac
+          $screen packed/*/"$app" tests/fixtures/tiny.pck &
+          sleep 8
+          kill -0 $!
+          kill $!
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.os }}
+          name: packed-${{ matrix.os }}
           path: dist/*
           if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packed-*
+          path: dist
+          merge-multiple: true
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)
+          test "$GITHUB_REF_NAME" = "v$version"
+          cd dist
+          test "$(ls | wc -l)" -eq 8
+          sha256sum -- * > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME" -- *

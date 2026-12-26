@@ -1,0 +1,78 @@
+/// Records the app at work for the introduction film: a real run over real packages, seen as often as
+/// the film shows it, then drawn picture by picture.
+///   blood run pck_extractor_gui.film.main -- OUTPUT PICTURES PACKAGE...
+/// PICTURES gets empty.png, hovering.png, list.png, run-00.png, run-01.png and so on, and finished.png.
+namespace pck_extractor_gui.film
+
+/// Between two pictures of the run.
+priv const STEP_MS: u64 = 33
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn still(s: pck_extractor_gui.Model, folder: str, name: str) -> bool needs { ui.WindowHost } {
+    pck_extractor_gui.pictures.picture(s, pck_extractor_gui.WINDOW_W, pck_extractor_gui.WINDOW_H, "gui/assets/fonts", "$folder/$name.png")
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, ui.WindowHost
+        pck_extractor.Vorbis, pck_extractor.CMemory, pck_extractor.Lame
+    } {
+        let args = std.os.args()
+        if args.len() < 3 { return 2 }
+        let output = args[0].clone()
+        let folder = args[1].clone()
+        let paths: Vec<str> = []
+        for i in 2..args.len() { paths.push(args[i].clone()) }
+
+        let s = pck_extractor_gui.Model { home: "/Users/me", output: "/Users/me/Music/PCK Extractor", drops: true }
+        if !still(s, folder, "empty") { return 1 }
+        s.hovering = true
+        let _ = still(s, folder, "hovering")
+        s.hovering = false
+        s.looking = 1
+        pck_extractor_gui.looked(mut s, pck_extractor_gui.look_in(paths))
+        let cmds = ui.Cmds.new<pck_extractor_gui.Msg>()
+        if s.entries.len() > 0 && s.entries[0].folded { pck_extractor_gui.update(mut s, .Fold(0), mut cmds) }
+        let _ = still(s, folder, "list")
+
+        // The run itself. Nothing is drawn until it is over, so drawing doesn't slow it down.
+        pck_extractor_gui.update(mut s, .Start, mut cmds)
+        let packages = pck_extractor_gui.packages_to_convert(s)
+        let config = s.config.clone()
+        let board = Mutex.new(pck_extractor.Board {})
+        let seen: Vec<Vec<pck_extractor.TrackState>> = []
+        let over = Mutex.new(false)
+        let started = std.sys.Clock.now()
+        let result: Result<pck_extractor.Report, str> = .Err("never ran")
+        scope {
+            let job = fork {
+                let r = pck_extractor_gui.convert_to(packages, output, config, board)
+                over.with { mut o => o = true }
+                r
+            }
+            while !(over.with { mut o => o }) {
+                seen.push(board.with { mut b => b.tracks.clone() })
+                let due = started + seen.len() * STEP_MS * 1_000_000
+                let now = std.sys.Clock.now()
+                if due > now { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+            }
+            result = std.tasks.Task.join_ok(move job)
+        }
+        let _ = Mutex.into_inner(move board)
+        let _ = Mutex.into_inner(move over)
+        for i in 0..seen.len() {
+            s.states = seen[i].clone()
+            if !still(s, folder, "run-${two(i)}") { return 1 }
+        }
+        // The last look at the board, with everything through.
+        if s.states.len() == 0 { return 1 }
+        for i in 0..s.states.len() {
+            if s.states[i].stage != .Failed { s.states[i] = pck_extractor.TrackState { stage: .Done, part: 1.0 } }
+        }
+        pck_extractor_gui.ended(mut s, result)
+        let _ = still(s, folder, "finished")
+        std.sys.Stdio.eprintln("${seen.len()} pictures: ${pck_extractor_gui.status(s)} ${s.notice}")
+        0
+    }
+}

@@ -1,0 +1,436 @@
+namespace pck_extractor_gui
+
+priv fn fixture(name: str) -> str { "tests/fixtures/$name.pck" }
+
+priv fn send(mut s: Model, msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, msg, mut cmds)
+}
+
+/// A list of packages with these many tracks, each ten seconds long.
+priv fn listing(sizes: Vec<u64>) -> Model {
+    let s = Model { output: "/out" }
+    let f = Found {}
+    for i in 0..sizes.len() {
+        let tracks = [pck_extractor.TrackInfo { name: "t$n", codec: "PCM", channels: 2, rate: 48000, ms: 10000 } for n in 0..sizes[i]]
+        f.packages.push(("/in/$i/a.pck", pck_extractor.PackageInfo { bytes: 5, tracks, broken: 0 }))
+    }
+    s.looking = 1
+    looked(mut s, f)
+    s
+}
+
+// The model.
+
+test "packages are listed once, with names of their own" {
+    let s = listing([2, 1])
+    assert s.looking == 0 && s.entries.len() == 2
+    assert s.entries[0].name == "a" && s.entries[1].name == "a (2)"
+    assert s.rows == [Row.Package(0), .Track(0, 0), .Track(0, 1), .Package(1), .Track(1, 0)]
+    looked(mut s, Found { packages: [("/in/0/a.pck", s.entries[0].info.clone())] })
+    assert s.entries.len() == 2 && s.notice == "That package is already in the list"
+    // The first of two gives its name back.
+    send(mut s, .Remove(0))
+    assert s.entries.len() == 1 && s.entries[0].name == "a"
+}
+
+test "what can't be added is said, and the rest is added" {
+    let s = Model { looking: 1 }
+    looked(mut s, Found { problems: ["one", "two", "three"] })
+    assert s.notice == "one, and 2 more" && s.entries.len() == 0
+    offered(mut s, ["x.pck"])
+    assert s.notice == "" && s.looking == 1 && s.asks == [Ask.Look(["x.pck"])]
+    offered(mut s, [])
+    assert s.asks.len() == 1
+}
+
+test "a track with a problem can't be chosen" {
+    let s = Model { looking: 1 }
+    let bad = pck_extractor.TrackInfo { name: "b", codec: "?", problem: "damaged" }
+    let good = pck_extractor.TrackInfo { name: "g", codec: "PCM", ms: 1000 }
+    looked(mut s, Found { packages: [("/a.pck", pck_extractor.PackageInfo { bytes: 1, tracks: [bad, good], broken: 0 })] })
+    assert s.entries[0].wanted == [false, true]
+    send(mut s, .WantTrack(0, 0))
+    assert s.entries[0].wanted == [false, true]
+    send(mut s, .WantPackage(0))
+    assert s.entries[0].wanted == [false, false] && !can_start(s) && status(s) == "No tracks chosen"
+    send(mut s, .WantPackage(0))
+    assert s.entries[0].wanted == [false, true] && can_start(s)
+}
+
+test "choosing tracks decides what the engine skips" {
+    let s = listing([3, 2])
+    send(mut s, .WantTrack(0, 1))
+    send(mut s, .WantPackage(1))
+    let p = packages_to_convert(s)
+    assert p.len() == 2 && p[0].skip == [1u64] && p[1].skip == [0u64, 1]
+    assert p[1].path == "/in/1/a.pck" && p[1].name == "a (2)"
+    assert first_track(s, 1) == 3 && wanted_tracks(s) == 2 && total_tracks(s) == 5
+}
+
+test "a run starts once, can be stopped once, and locks the list" {
+    let s = listing([2])
+    send(mut s, .Start)
+    send(mut s, .Start)
+    assert s.phase == .Running && s.asks == [Ask.Convert]
+    let before = s.clone()
+    for m in [Msg.Clear, .Remove(0), .WantTrack(0, 0), .WantPackage(0), .Mp3, .Flac, .Wav, .FlacRate(96000), .ChooseFiles, .ChooseOutput, .Paste] { send(mut s, m) }
+    assert s == before
+    offered(mut s, ["more.pck"])
+    assert s.asks == [Ask.Convert] && s.notice.starts_with("Wait")
+    // Looking around is fine.
+    send(mut s, .Fold(0))
+    assert s.rows == [Row.Package(0)]
+    send(mut s, .Stop)
+    send(mut s, .Stop)
+    assert s.phase == .Stopping && s.asks == [Ask.Convert, .Stop] && status(s) == "Stopping"
+    ended(mut s, .Ok(pck_extractor.Report { converted: 1, cancelled: 1 }))
+    assert s.phase == .Ready && status(s) == "Stopped after 1 track"
+}
+
+test "a run needs tracks and a format" {
+    let s = listing([1])
+    send(mut s, .Flac)
+    assert can_start(s)
+    send(mut s, .Mp3)
+    assert !can_start(s) && status(s) == "Choose a format"
+    send(mut s, .Start)
+    assert s.phase == .Ready
+    send(mut s, .Wav)
+    assert can_start(s)
+    s.looking = 1
+    assert !can_start(s) && status(s) == "Reading"
+    assert !can_start(Model {})
+}
+
+test "progress goes by how long tracks play, without the ones left out" {
+    let s = listing([3, 1])
+    s.entries[0].info.tracks[0].ms = 80000
+    send(mut s, .WantTrack(0, 2))
+    send(mut s, .Start)
+    assert progress(s) == 0.0
+    s.states = [pck_extractor.TrackState { stage: .Working, part: 0.5 }, pck_extractor.TrackState { stage: .Failed }, pck_extractor.TrackState { stage: .Skipped }, pck_extractor.TrackState {}]
+    assert (progress(s) - 0.5).abs() < 0.001
+    assert finished_in(s, 0) == 1 && finished_in(s, 1) == 0 && status(s) == "1 of 3 tracks"
+}
+
+test "the result stays until something changes" {
+    for m in [Msg.WantTrack(0, 0), .WantPackage(0), .Mp3, .FlacDepth(32), .Mp3Bits(128), .Remove(0), .Clear] {
+        let s = listing([2])
+        s.states = [pck_extractor.TrackState { stage: .Done }, pck_extractor.TrackState { stage: .Done }]
+        ended(mut s, .Ok(pck_extractor.Report { converted: 2, failed: 1, ms: 2345 }))
+        assert status(s) == "2 tracks converted in 2.3 s, 1 failed"
+        send(mut s, .Fold(0))
+        assert s.report is .Some(_)
+        send(mut s, m)
+        assert s.report is .None && s.states.len() == 0
+    }
+    let s = listing([2])
+    ended(mut s, .Err("Can't write"))
+    assert s.phase == .Ready && s.notice == "Can't write" && s.report is .None
+}
+
+test "settings are remembered as they change" {
+    let s = Model {}
+    for m in [Msg.FlacRate(48000), .FlacDepth(32), .Mp3Rate(48000), .Mp3Bits(192), .Wav] {
+        send(mut s, m)
+        assert s.asks == [Ask.Save]
+        s.asks = []
+    }
+    assert s.config.flac.sample_rate == 48000 && s.config.flac.bit_depth == 32
+    assert s.config.mp3.sample_rate == 48000 && s.config.mp3.bit_rate == 192 && !s.config.cleanup
+    chose_output(mut s, "/elsewhere")
+    assert s.output == "/elsewhere" && s.asks == [Ask.Save]
+    assert parse_saved(std.json.encode(Saved { output: s.output.clone(), config: s.config.clone() })) == Saved { output: "/elsewhere", config: s.config.clone() }
+}
+
+test "the list scrolls no further than its ends" {
+    let s = listing([100])
+    send(mut s, .ScrollBy(-50.0))
+    assert s.scroll == 0.0
+    send(mut s, .ScrollBy(1.0e9))
+    let most = 101.0 * ROW_H - list_height(WINDOW_H)
+    assert s.scroll == most
+    // A taller window shows more of the end, not a gap.
+    send(mut s, .Resized(WINDOW_H + 100.0))
+    assert s.scroll == most - 100.0
+    send(mut s, .Fold(0))
+    assert s.scroll == 0.0
+}
+
+test "many tracks at once arrive folded" {
+    assert listing([150, 100]).rows.len() == 2
+    assert listing([250]).rows.len() == 251
+    assert listing([20, 20]).rows.len() == 42
+}
+
+test "wording" {
+    assert clock(0) == "0:00" && clock(400) == "0:01" && clock(187_400) == "3:07" && clock(3_723_000) == "1:02:03"
+    assert size(999) == "999 B" && size(1500) == "1.5 KB" && size(48_213_004) == "48.2 MB" && size(123_456_789) == "123 MB" && size(7_100_000_000) == "7.1 GB"
+    assert rate(44100) == "44.1 kHz" && rate(48000) == "48 kHz" && rate(22050) == "22.0 kHz"
+    assert channels(1) == "mono" && channels(6) == "5.1" && channels(3) == "3 ch"
+    assert count(1, "track") == "1 track" && count(0, "track") == "0 tracks"
+    assert short_path("/Users/me/Music", "/Users/me") == "~/Music" && short_path("/Users/me", "/Users/me") == "~"
+    assert short_path("/Users/mel/Music", "/Users/me") == "/Users/mel/Music" && short_path("/a", "") == "/a"
+}
+
+priv fn columns_of(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c >= 0x2e80 { 2 } else { 1 } }
+    n
+}
+
+test "long text keeps both its ends" {
+    assert fit("short", 5) == "short" && fit("abcdefghij", 7) == "abc…hij"
+    assert fit("音楽音楽音楽", 7) == "音…楽" || fit("音楽音楽音楽", 7) == "音楽…楽"
+    assert fit("naïve_café_étude", 8).len() < 16 && fit("", 3) == "" && fit("abcdef", 0) == "…"
+    let path = "/Volumes/Backup Drive/Projects/Game Audio Archive/extracted"
+    let whole = wrap(path, 31, 5)
+    assert std.text.join(whole, "") == path && whole[0].ends_with("/")
+    for most in 1..5u64 {
+        for room in 8..40u64 {
+            let lines = wrap("$path$path/音楽/end", room, most)
+            assert lines.len() <= most
+            for l in lines { assert columns_of(l) <= room }
+            assert lines[lines.len() - 1].ends_with("end")
+        }
+    }
+}
+
+// Settings.
+
+test "unusable settings are as good as none" {
+    assert parse_saved("") == Saved {} && parse_saved("[]") == Saved {}
+    let odd = Saved { output: "/o", config: pck_extractor.Config { mp3: pck_extractor.Mp3Config { bit_rate: 9999 } } }
+    assert parse_saved(std.json.encode(odd)) == Saved { output: "/o" }
+}
+
+test "settings survive on disk, in a folder that is made for them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pck_extractor")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let file = "${dir.path()}/new/folder/settings.json"
+        assert load_settings(file) == Saved {}
+        let s = Saved { output: "/音楽", config: pck_extractor.Config { cleanup: false } }
+        save_settings(file, s)?
+        assert load_settings(file) == s
+        save_settings("", s)?
+        assert load_settings("") == Saved {}
+    }
+}
+
+// The worker.
+
+test "looking takes files and folders, and says what isn't right" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pck_extractor")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let top: str = dir.path().clone()
+        std.sys.Fs.make_dir_all("$top/deep/er")?
+        std.sys.Fs.make_dir_all("$top/bare")?
+        std.sys.Fs.write("$top/deep/er/UPPER.PCK", std.sys.Fs.read(fixture("tiny"))?)?
+        std.sys.Fs.write("$top/silent.pck", [1, 2, 3])?
+        std.sys.Fs.write("$top/readme.txt", [1])?
+        let f = look_in([fixture("codecs"), "$top/deep", "$top/bare", "$top/silent.pck", "$top/readme.txt", "$top/gone.pck"])
+        assert f.packages.len() == 2 && f.packages[0].0 == fixture("codecs") && f.packages[1].0.ends_with("UPPER.PCK")
+        assert f.problems == [
+            "There are no .pck files in bare", "silent.pck has no audio in it", "readme.txt isn't a .pck file", "Can't open gone.pck"
+        ]
+    }
+}
+
+test "converting leaves only what was asked for, beside what was there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pck_extractor.Vorbis, pck_extractor.CMemory, pck_extractor.Lame } {
+        let dir = std.r#test.TempDir.with_prefix("pck_extractor")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let out: str = dir.path().clone()
+        // The user's own files, where the command-line program would clean up.
+        for d in ["wav", "processing"] {
+            std.sys.Fs.make_dir_all("$out/$d")?
+            std.sys.Fs.write("$out/$d/mine", [1])?
+        }
+        let s = Model { output: out.clone(), looking: 1 }
+        looked(mut s, look_in([fixture("loops"), fixture("surround")]))
+        send(mut s, .WantPackage(1))
+        send(mut s, .WantTrack(0, 0))
+        send(mut s, .Mp3)
+        let board = Mutex.new(pck_extractor.Board {})
+        defer { let _ = Mutex.into_inner(move board) }
+        let .Ok(r) = convert_to(packages_to_convert(s), out, s.config, board) else { assert false; return }
+        assert r.converted == 3 && r.failed == 0
+        let names = [e.name.clone() for e in std.sys.Fs.list(out)?]
+        names.sort()
+        assert names == ["flac", "processing", "wav"]
+        assert std.sys.Fs.list("$out/flac")?.len() == 1 && std.sys.Fs.list("$out/flac/loops")?.len() == 3
+        assert std.sys.Fs.list("$out/wav")?.len() == 1 && std.sys.Fs.list("$out/processing")?.len() == 1
+        // The engine's tracks line up with the list's.
+        s.states = board.with { mut b => b.tracks.clone() }
+        assert s.states.len() == total_tracks(s) && s.states[0].stage == .Skipped && s.states[1].stage == .Done && progress(s) == 1.0
+    }
+}
+
+test "a place that can't be written to is an answer, not a crash" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pck_extractor.Vorbis, pck_extractor.CMemory, pck_extractor.Lame } {
+        let dir = std.r#test.TempDir.with_prefix("pck_extractor")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let file = "${dir.path()}/a file"
+        std.sys.Fs.write(file, [1])?
+        let board = Mutex.new(pck_extractor.Board {})
+        defer { let _ = Mutex.into_inner(move board) }
+        let r = convert_to([pck_extractor.Package { path: fixture("tiny"), name: "tiny" }], file, pck_extractor.Config {}, board)
+        assert r is .Err(why) && why.starts_with("Can't read or write")
+    }
+}
+
+// The window.
+
+priv struct Screen {
+    scene: ui.Scene<Msg>
+    shell: ui.FakeShell
+    s: Model
+}
+
+priv fn paint(s: Model, mut v: ui.View<Msg>) { draw(s, own_faces(), mut v) }
+
+priv fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, msg, mut cmds)
+    cmds
+}
+
+/// Letters as wide as the program's own.
+priv fn letters() -> ui.OutlineText { ui.OutlineText { advance: 7.8 } }
+
+priv fn show(move s: Model, w: f32, h: f32) -> Screen {
+    s.height = h
+    let c = Screen { scene: ui.Scene.open<Msg>(256, w, h), shell: ui.FakeShell {}, s }
+    let _ = c.scene.step_with(c.s, mut c.shell, letters(), paint)
+    c
+}
+
+priv fn act(mut c: Screen, e: ui.Input) {
+    c.scene.input_with(mut c.s, e, paint, on)
+    c.scene.invalidate()
+    let _ = c.scene.step_with(c.s, mut c.shell, letters(), paint)
+}
+
+priv fn at(path: [str]) -> ui.Id {
+    let id = ui.key("root")
+    for k in path { id = id.child(k) }
+    id
+}
+
+priv fn press(mut c: Screen, path: [str]) {
+    assert c.scene.rect_of(at(path)) is .Some(_)
+    act(mut c, .Activate { id: at(path) })
+}
+
+test "every state is laid out soundly, at every size" {
+    for (name, s) in pck_extractor_gui.pictures.states() {
+        for (w, h) in [(WINDOW_W, WINDOW_H), (LEAST_W, LEAST_H), (2400.0, 1400.0)] {
+            let c = show(s.clone(), w, h)
+            let found = ui.lint_layout(c.scene, ui.LayoutLintConfig {})
+            let said = ["$name at $w: ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}" for f in found]
+            assert std.text.join(said, "\n") == ""
+        }
+    }
+}
+
+test "text stands out from what is behind it" {
+    for (name, s) in pck_extractor_gui.pictures.states() {
+        // Settings are dimmed on purpose during a run.
+        if s.phase != .Ready || s.hovering { continue }
+        let c = show(s.clone(), WINDOW_W, WINDOW_H)
+        let found: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(c.scene, ui.ContrastConfig {}, mut found)
+        let said = ["$name: ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}" for f in found]
+        assert std.text.join(said, "\n") == ""
+    }
+}
+
+test "the empty window offers files and folders" {
+    let c = show(Model {}, WINDOW_W, WINDOW_H)
+    press(mut c, ["empty", "ways", "files"])
+    press(mut c, ["empty", "ways", "folder"])
+    assert c.s.asks == [Ask.PickFiles, .PickFolder]
+    assert c.scene.rect_of(at(["main"])) is .None
+}
+
+test "every control does its thing" {
+    let c = show(listing([3, 2]), WINDOW_W, WINDOW_H)
+    let rows = at(["main", "body", "list", "rows"])
+    act(mut c, .Activate { id: rows.index(2) })
+    assert c.s.entries[0].wanted == [true, false, true]
+    act(mut c, .Activate { id: rows.index(0).child("want") })
+    assert c.s.entries[0].wanted == [false, false, false]
+    act(mut c, .Activate { id: rows.index(0).child("fold") })
+    assert c.s.rows.len() == 4
+    act(mut c, .Activate { id: rows.index(1).child("remove") })
+    assert c.s.entries.len() == 1
+    act(mut c, .Activate { id: rows.index(0).child("want") })
+    for (k, v) in [("flac-rate", "96 kHz"), ("flac-depth", "32-bit"), ("mp3-rate", "48 kHz"), ("mp3-bits", "192")] { press(mut c, ["main", "body", "panel", k.clone(), v.clone()]) }
+    assert c.s.config.flac.sample_rate == 96000 && c.s.config.flac.bit_depth == 32 && c.s.config.mp3.sample_rate == 48000 && c.s.config.mp3.bit_rate == 192
+    press(mut c, ["main", "body", "panel", "mp3"])
+    assert !c.s.config.mp3.encode && c.scene.rect_of(at(["main", "body", "panel", "mp3-bits"])) is .None
+    press(mut c, ["main", "body", "panel", "flac"])
+    press(mut c, ["main", "body", "panel", "wav"])
+    assert !c.s.config.flac.encode && !c.s.config.cleanup
+    c.s.asks = []
+    press(mut c, ["main", "body", "panel", "change", "button"])
+    press(mut c, ["main", "head", "files"])
+    press(mut c, ["main", "head", "folder"])
+    press(mut c, ["main", "foot", "act", "start"])
+    press(mut c, ["main", "foot", "act", "stop"])
+    assert c.s.asks == [Ask.PickOutput, .PickFiles, .PickFolder, .Convert, .Stop]
+    assert c.scene.rect_of(at(["main", "head", "clear"])) is .None
+    ended(mut c.s, .Ok(pck_extractor.Report { converted: 3 }))
+    act(mut c, .Tick { now_ns: 1 })
+    press(mut c, ["main", "foot", "act", "reveal"])
+    assert c.s.asks[5] == Ask.Reveal("/out")
+    press(mut c, ["main", "head", "clear"])
+    assert c.s.entries.len() == 0 && c.scene.rect_of(at(["empty"])) is .Some(_)
+}
+
+test "keys work" {
+    let c = show(listing([100]), WINDOW_W, WINDOW_H)
+    let cmd = ui.Mods { cmd: true }
+    act(mut c, .Key { key: .Char { ch: 'o' }, mods: cmd })
+    act(mut c, .Key { key: .Char { ch: 'v' }, mods: cmd })
+    act(mut c, .Key { key: .Enter, mods: cmd })
+    act(mut c, .Key { key: .Char { ch: '.' }, mods: cmd })
+    assert c.s.asks == [Ask.PickFiles, .Paste, .Convert, .Stop]
+    act(mut c, .Key { key: .PageDown })
+    assert c.s.scroll == list_height(WINDOW_H)
+    act(mut c, .Key { key: .End })
+    let most = c.s.scroll
+    act(mut c, .Key { key: .PageUp })
+    assert c.s.scroll == most - list_height(WINDOW_H)
+    act(mut c, .Key { key: .Home })
+    assert c.s.scroll == 0.0
+}
+
+test "a wheel over the list scrolls it, and the bar can be dragged" {
+    let c = show(listing([100]), WINDOW_W, WINDOW_H)
+    act(mut c, .Wheel { x: 300.0, y: 300.0, dy: 75.0 })
+    assert c.s.scroll == 75.0
+    // Over the settings it doesn't.
+    act(mut c, .Wheel { x: WINDOW_W - 50.0, y: 300.0, dy: 75.0 })
+    assert c.s.scroll == 75.0
+    let .Some(bar) = c.scene.rect_of(at(["main", "body", "list", "bar", "track"])) else { assert false; return }
+    let x = bar.x + bar.w / 2.0
+    act(mut c, .Down { x, y: bar.y + 40.0 })
+    act(mut c, .Move { x, y: bar.y + bar.h })
+    act(mut c, .Up { x, y: bar.y + bar.h })
+    assert c.s.scroll == 101.0 * ROW_H - list_height(WINDOW_H)
+}
+
+test "a huge package draws only what shows" {
+    let s = listing([20000])
+    let small = show(listing([40]), WINDOW_W, WINDOW_H).scene.node_count()
+    let c = show(s, WINDOW_W, WINDOW_H)
+    assert c.scene.node_count() <= small + 12
+    act(mut c, .Key { key: .End })
+    assert c.scene.node_count() <= small + 12
+    // The last row ends where the list does.
+    let .Some(last) = c.scene.rect_of(at(["main", "body", "list", "rows"]).index(20000)) else { assert false; return }
+    assert (last.y + last.h - (WINDOW_H - FOOT_H)).abs() < 0.5
+}

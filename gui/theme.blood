@@ -1,0 +1,89 @@
+/// The look of blood-lang.org: near-black, one red, a condensed title face over monospaced text,
+/// square corners, hatched bars.
+namespace pck_extractor_gui
+
+priv fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn GROUND() -> ui.Color { hex(0x0a0a0a) }
+priv fn RAISED() -> ui.Color { hex(0x141212) }
+priv fn RULE() -> ui.Color { hex(0x262626) }
+priv fn EDGE() -> ui.Color { hex(0x6a6a6a) }
+priv fn INK() -> ui.Color { hex(0xf2f2f2) }
+priv fn MUTED() -> ui.Color { hex(0xa2a2a2) }
+priv fn FAINT() -> ui.Color { hex(0x898989) }
+priv fn RED() -> ui.Color { hex(0xdc1f3a) }
+priv fn RED_DEEP() -> ui.Color { hex(0xb5172f) }
+priv fn WHITE() -> ui.Color { hex(0xffffff) }
+priv fn RED_LIT() -> ui.Color { hex(0xf4475f) }
+priv fn RED_DARK() -> ui.Color { hex(0x4b1a26) }
+
+/// Slots for the fonts that come with the program.
+pub const FACE_TITLE: u8 = ui.FACE_USER
+pub const FACE_TEXT: u8 = ui.FACE_USER + 1
+pub const FACE_STRONG: u8 = ui.FACE_USER + 2
+
+/// The font files, by slot.
+pub const FONTS: [(u8, str); 3] = [
+    (FACE_TITLE, "Anton-Regular.ttf"), (FACE_TEXT, "IBMPlexMono-Regular.ttf"), (FACE_STRONG, "IBMPlexMono-Medium.ttf"),
+]
+
+/// Which slots to draw with: the system's faces stand in when the font files are missing.
+@derive(Copy, Eq, Show)
+pub struct Faces { pub title: u8 = ui.FACE_BOLD, pub text: u8 = ui.FACE_MONO, pub strong: u8 = ui.FACE_MONO }
+
+pub fn own_faces() -> Faces { Faces { title: FACE_TITLE, text: FACE_TEXT, strong: FACE_STRONG } }
+
+priv fn text_style(pt: f32, face: u8, c: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(pt, face), color: .Some(c) }
+}
+
+priv const DROP_BOX: ui.Size = ui.Size { w: 316.0, h: 450.54 }
+
+/// A point on the drop's outline: a round tip and a round belly, with straight sides between.
+priv fn drop_edge(i: u64, k: f32) -> ui.canvas.Pt {
+    if i <= TIP {
+        let a = 3.6717 + (5.7531 - 3.6717) * i.to_f32() / TIP.to_f32()
+        ui.canvas.Pt.new((158.0 + 20.0 * std.f32.cos(a)) * k, (20.0 + 20.0 * std.f32.sin(a)) * k)
+    } else {
+        let a = -0.5311 + (3.6727 + 0.5311) * (i - TIP - 1).to_f32() / BELLY.to_f32()
+        ui.canvas.Pt.new((158.0 + 158.0 * std.f32.cos(a)) * k, (292.54 + 158.0 * std.f32.sin(a)) * k)
+    }
+}
+
+/// Blood's drop, `h` high.
+priv fn drop_mark(mut v: ui.View<Msg>, key: str, h: f32, ink: ui.Color) {
+    let k = h / DROP_BOX.h
+    v.canvas(key, ui.Size { w: DROP_BOX.w * k, h }) { mut c, _ =>
+        // A fan around the belly's middle.
+        let mid = ui.canvas.Pt.new(158.0 * k, 292.54 * k)
+        let last = TIP + BELLY + 1
+        for i in 0..last + 1 {
+            let next = if i == last { 0 } else { i + 1 }
+            c.tri_solid(mid, drop_edge(i, k), drop_edge(next, k), ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        }
+    }
+    v.decorative()
+}
+priv const TIP: u64 = 8
+priv const BELLY: u64 = 56
+
+/// A hatched bar, filled up to `part`.
+priv fn hatched_bar(mut v: ui.View<Msg>, key: str, w: f32, h: f32, part: f32) {
+    // A canvas draws at most 256 strokes.
+    let step = if w > 900.0 { w / 110.0 } else { 8.0 }
+    v.canvas(key, ui.Size { w, h }) { mut c, _ =>
+        let full = w * ui.clamp01(part)
+        hatch(mut c, full, w, h, step, RED_DARK(), 1.5)
+        hatch(mut c, 0.0, full, h, step, RED(), 4.5)
+    }
+}
+
+priv fn hatch(mut c: ui.canvas.Ctx, from: f32, to: f32, h: f32, step: f32, ink: ui.Color, width: f32) {
+    if to <= from { return }
+    c.set_clip(ui.Rect { x: from, y: 0.0, w: to - from, h })
+    let x = std.f32.floor((from - h) / step) * step
+    while x < to {
+        c.line(ui.canvas.Pt.new(x - 1.0, h + 1.0), ui.canvas.Pt.new(x + h + 1.0, -1.0), ui.canvas.StrokeStyle { width, ink })
+        x += step
+    }
+}

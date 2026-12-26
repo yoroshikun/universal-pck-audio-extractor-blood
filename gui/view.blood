@@ -1,0 +1,323 @@
+/// Draws the window.
+namespace pck_extractor_gui
+
+priv const PANEL_W: f32 = 284.0
+priv const EDGE_PAD: f32 = 20.0
+
+pub fn draw(s: Model, f: Faces, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(GROUND()) })
+    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .ChooseFiles)
+    v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
+    v.key(.Enter, ui.Mods { cmd: true }, .Start)
+    v.key(.Char { ch: '.' }, ui.Mods { cmd: true }, .Stop)
+    let page = list_height(s.height)
+    v.key(.PageUp, ui.Mods {}, .ScrollBy(0.0 - page))
+    v.key(.PageDown, ui.Mods {}, .ScrollBy(page))
+    v.key(.Home, ui.Mods {}, .ScrollTo(0.0))
+    v.key(.End, ui.Mods {}, .ScrollTo(1.0e9))
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        if s.entries.len() == 0 {
+            empty(s, f, mut v)
+        } else {
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                head(s, f, mut v)
+                rule(mut v, "head-rule")
+                v.row("body", ui.Box { h: .Fill }) { mut v =>
+                    list(s, f, mut v)
+                    v.rect("panel-rule", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(RULE()) }) })
+                    panel(s, f, mut v)
+                }
+                rule(mut v, "foot-rule")
+                foot(s, f, mut v)
+            }
+        }
+        if s.hovering {
+            v.rect("hover", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style {
+                border_w: 3.0, border: .Some(RED()), bg: .Some(RED().with_alpha(0.03)), overlay: true, blocks_input: false
+            }) })
+        }
+    }
+}
+
+priv fn rule(mut v: ui.View<Msg>, key: str) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(RULE()) }) })
+}
+
+/// The red one, with black capitals.
+priv fn stamp(mut v: ui.View<Msg>, f: Faces, key: str, label: str, on: bool, msg: Msg) {
+    let base = ui.Style {
+        pad: ui.Insets.xy(22.0, 12.0), font: ui.Font.sized(14.0, f.strong)
+        bg: .Some(RED()), hover_bg: .Some(RED_DEEP()), pressed_bg: .Some(RED_DEEP()), color: .Some(WHITE())
+    }
+    if on {
+        v.button_styled(key, label, v.style(base), msg)
+    } else {
+        v.text(key, label, v.style(ui.Style { bg: .Some(RULE()), hover_bg: .None, pressed_bg: .None, color: .Some(FAINT()), ..base }))
+    }
+}
+
+/// Words that are a button.
+priv fn link(mut v: ui.View<Msg>, f: Faces, key: str, label: str, msg: Msg) {
+    v.button_styled(key, label, v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 6.0), font: ui.Font.sized(13.0, f.text), bg: .Some(ui.Color.clear())
+        color: .Some(MUTED()), hover_color: .Some(RED_LIT()), pressed_color: .Some(RED_LIT())
+    }), msg)
+}
+
+/// How many letters `pt` high fit in `w`. The faces are monospaced.
+priv fn columns(w: f32, pt: f32) -> u64 { if w > 0.0 { (w / (pt * 0.602)).to_u64() } else { 0 } }
+
+priv fn modifier() -> str { if std.os.target_os() == MACOS { "⌘" } else { "Ctrl+" } }
+
+priv fn empty(s: Model, f: Faces, mut v: ui.View<Msg>) {
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 0.0 }) { mut v =>
+        drop_mark(mut v, "drop", 92.0, RED())
+        v.spacer("s1", .Fixed(1.0), .Fixed(30.0))
+        v.text("title", if s.drops { "DROP YOUR PCK FILES HERE" } else { "OPEN YOUR PCK FILES" }, v.style(text_style(46.0, f.title, INK())))
+        v.spacer("s2", .Fixed(1.0), .Fixed(10.0))
+        v.text("what", "Turns the audio in Wwise .pck packages into FLAC and MP3", v.style(text_style(14.0, f.text, MUTED())))
+        v.spacer("s3", .Fixed(1.0), .Fixed(30.0))
+        v.row("ways", ui.Box { w: .Hug, gap: 14.0, align: .Center }) { mut v =>
+            stamp(mut v, f, "files", if s.looking > 0 { "READING" } else { "CHOOSE FILES" }, s.looking == 0, .ChooseFiles)
+            link(mut v, f, "folder", "or a folder", .ChooseFolder)
+        }
+        v.spacer("s4", .Fixed(1.0), .Fixed(22.0))
+        if s.notice != "" { v.text("notice", fit(s.notice, columns(v.width() - 2.0 * EDGE_PAD, 13.0)), v.style(text_style(13.0, f.text, RED_LIT()))) }
+        else if std.os.target_os() != LINUX { v.text("notice", "${modifier()}V pastes copied files", v.style(text_style(13.0, f.text, FAINT()))) }
+    }
+}
+
+priv fn head(s: Model, f: Faces, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { h: .Fixed(HEAD_H - 1.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(EDGE_PAD, 0.0) }) { mut v =>
+        drop_mark(mut v, "drop", 28.0, RED())
+        v.text("name", "PCK EXTRACTOR", v.style(text_style(24.0, f.title, INK())))
+        v.space()
+        if s.phase == .Ready {
+            link(mut v, f, "files", "add files", .ChooseFiles)
+            link(mut v, f, "folder", "add folder", .ChooseFolder)
+            link(mut v, f, "clear", "clear", .Clear)
+        }
+    }
+}
+
+priv fn list(s: Model, f: Faces, mut v: ui.View<Msg>) {
+    let h = v.height() - HEAD_H - FOOT_H
+    let total = s.rows.len().to_f32() * ROW_H
+    let anchor = (s.scroll / ROW_H).to_u64()
+    let end = ((s.scroll + h) / ROW_H).to_u64() + 2
+    if end > s.rows.len() { end = s.rows.len() }
+    let at = ui.ListAt {
+        first: if anchor > 0 { anchor - 1 } else { 0 }, end, anchor
+        top: anchor.to_f32() * ROW_H - s.scroll, sticky: .None, count: s.rows.len()
+    }
+    v.stack("list", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+            for i in at.first..at.end {
+                match s.rows[i] {
+                    .Package(p) => package_row(s, f, i, p, mut v)
+                    .Track(p, t) => track_row(s, f, i, p, t, mut v)
+                }
+            }
+        }
+        if total > h {
+            let long = if h * h / total < 32.0 { 32.0 } else { h * h / total }
+            let y = s.scroll / (total - h) * (h - long)
+            v.row("bar", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                v.col("track", ui.Box { w: .Fixed(16.0), h: .Fill, align: .Center }) { mut v =>
+                    v.spacer("above", .Fixed(1.0), .Fixed(y))
+                    v.rect("thumb", ui.Box { w: .Fixed(4.0), h: .Fixed(long), style: v.style(ui.Style { bg: .Some(EDGE()), inherit_hover: true, hover_bg: .Some(MUTED()) }) })
+                }
+                v.decorative()
+                v.on_drag { e => .Some(.ScrollTo((e.y - long / 2.0) / (h - long) * (total - h))) }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.ScrollBy(dy))
+        _ => .Pass
+    } }
+}
+
+@derive(Copy, Eq)
+priv enum Tick { On, Off, Some, Never }
+
+/// The little square of a choice.
+priv fn tick_box(mut v: ui.View<Msg>, key: str, t: Tick) {
+    let edge = if t == .Never { RULE() } else if t == .Off { EDGE() } else { RED() }
+    v.stack(key, ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { border_w: 1.5, border: .Some(edge) }), pad: ui.Insets.all(if t == .Some { 5.0 } else { 3.5 }) }) { mut v =>
+        if t == .On { v.rect("fill", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(RED()) }) }) }
+        if t == .Some { v.rect("fill", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(RED()) }) }) }
+    }
+    v.decorative()
+}
+
+/// One line under the other.
+priv fn lines(mut v: ui.View<Msg>, key: str, text: Vec<str>, st: ui.Style) {
+    let st = v.style(st)
+    v.col(key, ui.Box {}) { mut v =>
+        for i in 0..text.len() { v.text_box("$i", text[i], .Fill, .Hug, st) }
+    }
+}
+
+priv fn cell(mut v: ui.View<Msg>, key: str, text: str, w: f32, st: ui.Style) {
+    v.text_box(key, text, .Fixed(w), .Hug, v.style(ui.Style { text_align: .Some(.Right), ..st }))
+}
+
+priv fn package_row(s: Model, f: Faces, i: u64, p: u64, mut v: ui.View<Msg>) {
+    let e = s.entries[p]
+    let n = wanted_in(e)
+    let idle = s.phase == .Ready
+    let small = text_style(12.0, f.text, FAINT())
+    let bg = v.style(ui.Style { bg: .Some(RAISED()) })
+    v.row_ix(i, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 0.0, style: bg, pad: ui.Insets { left: EDGE_PAD - 8.0, right: 20.0 } }) { mut v =>
+        let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.row("want", ui.Box { w: .Fixed(30.0), h: .Fill, align: .Center, justify: .Center, style: bare }) { mut v =>
+            tick_box(mut v, "box", if n == 0 { .Off } else if n == e.wanted.len() { .On } else { .Some })
+        }
+        v.on_click(.WantPackage(p))
+        v.describe(0, "${e.name}: $n of ${e.wanted.len()} tracks chosen")
+        v.row("fold", ui.Box { h: .Fill, align: .Center, gap: 10.0, style: bare, pad: ui.Insets { left: 6.0 } }) { mut v =>
+            v.text_box("arrow", if e.folded { "+" } else { "–" }, .Fixed(10.0), .Hug, v.style(text_style(13.0, f.strong, RED_LIT())))
+            v.text_box("name", fit(e.name, columns(v.width() - PANEL_W - 350.0, 13.0)), .Fill, .Hug, v.style(text_style(13.0, f.strong, INK())))
+        }
+        v.on_click(.Fold(p))
+        v.describe(0, "${e.name}: ${if e.folded { "folded" } else { "open" }}")
+        if s.states.len() > 0 {
+            cell(mut v, "done", "${finished_in(s, p)}/$n", 90.0, small)
+        } else {
+            cell(mut v, "count", count(e.wanted.len(), "track"), 100.0, small)
+            cell(mut v, "size", size(e.info.bytes), 84.0, small)
+        }
+        if idle {
+            v.button_box("remove", "×", .Fixed(28.0), .Fixed(28.0), v.style(ui.Style {
+                pad: ui.Insets.zero(), font: ui.Font.aligned(16.0, f.text, .Center), bg: .Some(ui.Color.clear())
+                color: .Some(FAINT()), hover_color: .Some(RED_LIT()), pressed_color: .Some(RED_LIT())
+            }), .Remove(p))
+            v.describe(0, "Remove ${e.name}")
+        } else { v.spacer("remove", .Fixed(28.0), .Fixed(28.0)) }
+    }
+}
+
+priv fn track_row(s: Model, f: Faces, i: u64, p: u64, t: u64, mut v: ui.View<Msg>) {
+    let info = s.entries[p].info.tracks[t]
+    let wanted = s.entries[p].wanted[t]
+    let id = first_track(s, p) + t
+    let small = text_style(12.0, f.text, FAINT())
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(RAISED()), pressed_bg: .Some(RAISED()) })
+    v.row_ix(i, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 10.0, style: st, pad: ui.Insets { left: EDGE_PAD, right: 28.0 } }) { mut v =>
+        tick_box(mut v, "box", if info.problem != "" { .Never } else if wanted { .On } else { .Off })
+        let room = columns(v.width() - PANEL_W - 423.0, 13.0)
+        v.text_box("name", fit(info.name, room), .Fill, .Hug, v.style(text_style(13.0, f.text, if wanted { INK() } else { FAINT() })))
+        let why = if id < s.states.len() && s.states[id].stage == .Failed { s.states[id].why } else { info.problem }
+        if why != "" {
+            v.text_box("why", fit(why, 2 * columns(320.0, 12.0) - 8), .Fixed(320.0), .Hug, v.style(ui.Style { text_align: .Some(.Right), ..text_style(12.0, f.text, RED_LIT()) }))
+        } else {
+            cell(mut v, "codec", if info.codec == "other" { "" } else { info.codec }, 80.0, small)
+            cell(mut v, "channels", channels(info.channels), 54.0, small)
+            cell(mut v, "rate", if info.rate == 0 { "" } else { rate(info.rate) }, 72.0, small)
+            if id < s.states.len() && wanted {
+                v.row("state", ui.Box { w: .Fixed(84.0), justify: .End }) { mut v =>
+                    match s.states[id].stage {
+                        .Working => hatched_bar(mut v, "bar", 72.0, 8.0, s.states[id].part)
+                        .Done => v.text("done", "done", v.style(text_style(12.0, f.text, INK())))
+                        .Skipped => v.text("stopped", "stopped", v.style(small))
+                        _ => v.text("waiting", "waiting", v.style(small))
+                    }
+                }
+            } else { cell(mut v, "length", if info.ms == 0 { "" } else { clock(info.ms) }, 84.0, text_style(12.0, f.text, MUTED())) }
+        }
+    }
+    v.on_click(.WantTrack(p, t))
+    v.describe_switch(wanted)
+    v.describe(0, info.name)
+}
+
+priv fn panel(s: Model, f: Faces, mut v: ui.View<Msg>) {
+    let c = s.config
+    // Fixed while a run uses them.
+    let st = v.style(ui.Style { opacity: if s.phase == .Ready { 1.0 } else { 0.45 } })
+    v.scroll("panel", ui.Box { w: .Fixed(PANEL_W), h: .Fill, style: st, pad: ui.Insets.xy(EDGE_PAD, 18.0) }) { mut v =>
+        format(mut v, f, "flac", "FLAC", "lossless", c.flac.encode, .Flac)
+        if c.flac.encode {
+            v.row("flac-rate", ui.Box { gap: 2.0, pad: ui.Insets { left: 16.0 } }) { mut v =>
+                for r in [44100u32, 48000, 96000] { choice(mut v, f, rate(r), c.flac.sample_rate == r, .FlacRate(r)) }
+            }
+            v.row("flac-depth", ui.Box { gap: 2.0, pad: ui.Insets { left: 16.0 } }) { mut v =>
+                for b in [16u32, 32] { choice(mut v, f, "$b-bit", c.flac.bit_depth == b, .FlacDepth(b)) }
+            }
+        }
+        v.spacer("s1", .Fill, .Fixed(12.0))
+        format(mut v, f, "mp3", "MP3", "small", c.mp3.encode, .Mp3)
+        if c.mp3.encode {
+            v.row("mp3-rate", ui.Box { gap: 2.0, pad: ui.Insets { left: 16.0 } }) { mut v =>
+                for r in [44100u32, 48000] { choice(mut v, f, rate(r), c.mp3.sample_rate == r, .Mp3Rate(r)) }
+            }
+            v.row("mp3-bits", ui.Box { gap: 2.0, pad: ui.Insets { left: 16.0 } }) { mut v =>
+                for b in [128u32, 192, 256, 320] { choice(mut v, f, "$b", c.mp3.bit_rate == b, .Mp3Bits(b)) }
+                v.text_box("unit", "kbps", .Hug, .Hug, v.style(ui.Style { pad: ui.Insets.xy(6.0, 7.0), ..text_style(12.0, f.text, FAINT()) }))
+            }
+        }
+        v.spacer("s2", .Fill, .Fixed(12.0))
+        format(mut v, f, "wav", "WAV", "unchanged", !c.cleanup, .Wav)
+        v.spacer("s3", .Fill, .Fixed(26.0))
+        v.text("save-to", "SAVE TO", v.style(text_style(12.0, f.strong, FAINT())))
+        v.spacer("s4", .Fill, .Fixed(8.0))
+        lines(mut v, "output", wrap(short_path(s.output, s.home), columns(PANEL_W - 2.0 * EDGE_PAD, 13.0), 5), text_style(13.0, f.text, INK()))
+        v.spacer("s5", .Fill, .Fixed(4.0))
+        v.row("change", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0 } }) { mut v =>
+            v.button_styled("button", "change folder", v.style(ui.Style {
+                pad: ui.Insets { top: 5.0, bottom: 5.0 }, font: ui.Font.sized(13.0, f.text), bg: .Some(ui.Color.clear())
+                color: .Some(RED_LIT()), hover_color: .Some(INK()), pressed_color: .Some(INK())
+            }), .ChooseOutput)
+        }
+    }
+}
+
+priv fn format(mut v: ui.View<Msg>, f: Faces, key: str, name: str, about: str, on: bool, msg: Msg) {
+    v.row(key, ui.Box { h: .Fixed(30.0), align: .Center, gap: 10.0, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) }) { mut v =>
+        tick_box(mut v, "box", if on { .On } else { .Off })
+        v.text("name", name, v.style(text_style(14.0, f.strong, if on { INK() } else { MUTED() })))
+        v.text("about", about, v.style(text_style(12.0, f.text, FAINT())))
+    }
+    v.on_click(msg)
+    v.describe_switch(on)
+    v.describe(0, name)
+}
+
+/// One of a few, underlined in red when it is the one.
+priv fn choice(mut v: ui.View<Msg>, f: Faces, label: str, on: bool, msg: Msg) {
+    v.col(label, ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) }) { mut v =>
+        v.text("label", label, v.style(ui.Style {
+            pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 5.0 }, inherit_hover: true, hover_color: .Some(INK())
+            ..text_style(12.0, if on { f.strong } else { f.text }, if on { INK() } else { MUTED() })
+        }))
+        v.rect("line", ui.Box { h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(if on { RED() } else { RULE() }) }) })
+    }
+    v.on_click(msg)
+    v.describe_switch(on)
+    v.describe(0, label)
+}
+
+priv fn foot(s: Model, f: Faces, mut v: ui.View<Msg>) {
+    let w = v.width() - 2.0 * EDGE_PAD - 24.0 - 330.0
+    v.row("foot", ui.Box { h: .Fixed(FOOT_H - 1.0), align: .Center, gap: 24.0, pad: ui.Insets.xy(EDGE_PAD, 0.0) }) { mut v =>
+        v.col("status", ui.Box { gap: 10.0 }) { mut v =>
+            if s.notice != "" { lines(mut v, "notice", wrap(s.notice, columns(w, 13.0), 3), text_style(13.0, f.text, RED_LIT())) }
+            else { v.text_box("line", status(s), .Fill, .Hug, v.style(text_style(13.0, f.text, INK()))) }
+            if s.phase != .Ready || (s.report is .Some(_) && s.notice == "") {
+                hatched_bar(mut v, "progress", w, 12.0, progress(s))
+                v.describe(0, "${(progress(s) * 100.0).to_u64()}%")
+            }
+        }
+        v.row("act", ui.Box { w: .Fixed(330.0), justify: .End, align: .Center, gap: 10.0 }) { mut v =>
+            if s.phase == .Ready {
+                if s.report is .Some(r) && r.converted > 0 {
+                    link(mut v, f, "again", "convert again", .Start)
+                    stamp(mut v, f, "reveal", "SHOW FILES", true, .Reveal)
+                } else { stamp(mut v, f, "start", "CONVERT", can_start(s), .Start) }
+            } else {
+                stamp(mut v, f, "stop", if s.phase == .Stopping { "STOPPING" } else { "STOP" }, s.phase == .Running, .Stop)
+            }
+        }
+    }
+}

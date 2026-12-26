@@ -1,0 +1,49 @@
+/// How a run is seen, and stopped, from another thread.
+namespace pck_extractor
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Waiting
+    Working
+    Done
+    Failed
+    /// Not wanted, or the run was stopped first.
+    Skipped
+}
+
+@derive(Eq, Show)
+pub struct TrackState {
+    pub stage: Stage = .Waiting
+    /// How much of it is done, from 0 to 1.
+    pub part: f32 = 0.0
+    /// Why it failed.
+    pub why: str = ""
+}
+
+/// A run, seen from outside. The run and whoever watches it share one, in a `Mutex`.
+@derive(Eq, Show)
+pub struct Board {
+    /// Set it to stop the run. Tracks that aren't finished leave no files.
+    pub stop: bool = false
+    /// In the order of the packages, and of the tracks in each. Empty until the packages are read.
+    pub tracks: Vec<TrackState> = []
+}
+
+priv fn stopped(board: Mutex<Board>) -> bool { board.with { mut b => b.stop } }
+
+priv fn advance(board: Mutex<Board>, id: u64, part: f32) {
+    board.with { mut b =>
+        b.tracks[id].stage = .Working
+        b.tracks[id].part = part
+    }
+}
+
+priv fn finish(board: Mutex<Board>, id: u64, o: Outcome) {
+    board.with { mut b =>
+        b.tracks[id] = match o {
+            .Done => TrackState { stage: .Done, part: 1.0 }
+            .Failed(why) => TrackState { stage: .Failed, why: why.clone() }
+            .Cancelled => TrackState { stage: .Skipped }
+        }
+    }
+}
