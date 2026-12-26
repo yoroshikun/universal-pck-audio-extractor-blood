@@ -3,6 +3,10 @@
 Extracts the audio in Wwise `.pck` packages to FLAC and MP3. There is a desktop app and a command-line
 program, and both do the same work with the same code.
 
+[![Play the introduction film: 40 seconds, with sound](docs/intro.jpg)](docs/intro.mp4)
+
+*The introduction film: 40 seconds, with sound. Its sources are in `video/`.*
+
 ![The desktop app converting two packages](docs/app.png)
 
 **This is an experiment.** It tests how efficient a real program can be in
@@ -157,4 +161,4 @@ sources; the program links them statically. `resample.blood` and the downmix in 
 (LGPL 2.1 or later). The Wwise parts and `codebooks.blood` follow vgmstream (ISC-style licence) and
 ww2ogg. The desktop app comes with the fonts Anton and
 IBM Plex Mono (SIL Open Font License) and, on Linux, wgpu-native (MIT or Apache 2.0). Its icon is Blood's
-drop. The notices are in `licenses/`.
+drop. The film's serif font is Noto Serif (SIL Open Font License). The notices are in `licenses/`.

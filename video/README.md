@@ -26,4 +26,12 @@ cd "$BLOODSHOT"
 ./scripts/bloodshot render pck_intro target/pck_intro.mp4
 ```
 
+`docs/intro.mp4` is a smaller copy, under GitHub's limit of 10 MB for a video (in bash; zsh doesn't split `$X`):
+
+```sh
+X="-c:v libx264 -preset veryslow -profile:v high -level:v 4.2 -refs 4 -pix_fmt yuv420p -b:v 1760k -maxrate 6000k -bufsize 9000k -x264-params aq-mode=3:aq-strength=0.9:keyint=300"
+ffmpeg -i pck_intro.mp4 $X -pass 1 -an -f null /dev/null
+ffmpeg -i pck_intro.mp4 $X -pass 2 -c:a aac -b:a 160k -movflags +faststart -map_metadata -1 intro.mp4
+```
+
 A new recording takes its own time. If it is not 47 pictures and 1.5 s long, change `RUN_PICTURES` and the times written in the film to match.
