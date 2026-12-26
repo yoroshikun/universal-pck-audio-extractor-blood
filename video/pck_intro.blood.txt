@@ -1,0 +1,955 @@
+/// PCK Extractor. The introduction film for the desktop app: a sealed package, what is in it, and the app at work.
+/// Stage coordinates: 960 x 540 points, 120 beats a minute. The app's pictures come from `gui/film.blood`.
+namespace bloodshot.pck_intro
+
+priv const INPUTS: str = "target/pck"
+/// Pictures of the run, `run-00.png` and on, one every 33 ms.
+priv const RUN_PICTURES: u64 = 47
+priv const SLOT_EMPTY: u32 = 1u32
+priv const SLOT_HOVER: u32 = 2u32
+priv const SLOT_LIST: u32 = 3u32
+priv const SLOT_DONE: u32 = 4u32
+priv const SLOT_RUN: u32 = 5u32
+
+priv const SERIF: u8 = 16u8
+priv const MONO: u8 = 17u8
+priv const HEAVY: u8 = 18u8
+
+priv const EMBER: ui.Color = ui.Color.srgb(255u8, 104u8, 62u8, 1.0)
+priv const CRIMSON: ui.Color = ui.Color.srgb(226u8, 34u8, 44u8, 1.0)
+priv const DIM: ui.Color = ui.Color.srgb(196u8, 58u8, 54u8, 1.0)
+priv const PAPER: ui.Color = ui.Color.srgb(255u8, 240u8, 232u8, 1.0)
+priv const BAR: ui.Color = ui.Color.srgb(158u8, 24u8, 32u8, 1.0)
+priv const BLACK: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+
+// The cut, in beats.
+priv const SEALED: u64 = 8
+priv const LAND: u64 = 10
+priv const DROP: u64 = 14
+priv const STRIKE: u64 = 16
+priv const WALL: u64 = 17
+priv const APP: u64 = 24
+priv const RELEASE: u64 = 28
+priv const PRESS: u64 = 34
+priv const TIME: u64 = 41
+priv const FORMATS: u64 = 48
+priv const SYSTEMS: u64 = 60
+priv const DARK: u64 = 65
+priv const TITLE: u64 = 66
+priv const NAME: u64 = 68
+priv const END: u64 = 80
+
+priv fn at(beat: u64) -> u64 { bloodshot.BeatGrid.new(120.0).beat_ns(beat) }
+priv fn secs_since(t: u64, beat: u64) -> f32 { if t <= at(beat) { 0.0 } else { bloodshot.secs(t - at(beat)) } }
+/// From 0 to 1 over `beats` beats from beat `from`.
+priv fn over(t: u64, from: f32, beats: f32, e: bloodshot.Ease) -> f32 {
+    bloodshot.ease_at(e, ui.clamp01((bloodshot.secs(t) * 2.0 - from) / beats))
+}
+priv fn mix(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+
+// ── Letters ───────────────────────────────────────────────────────────────────────────────────
+
+/// A word as triangles, set at 100 points with its baseline at 0.
+priv struct Word { tri: Vec<[f32; 6]>, flags: Vec<u32>, w: f32 }
+
+priv fn set_word(text: str, face: u8, track: f32) -> Word needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let style = bloodshot.TypeStyle.new(100.0, face, PAPER).tracking(track)
+    let l = bloodshot.SfText {}.animator_layout(text, style) catch {
+        _ => fail bloodshot.err(bloodshot.ErrorKind.Host, "can't set $text")
+    }
+    let out = Word { tri: [], flags: [], w: 0.0 }
+    if l.clusters.len() > 0 {
+        let last = l.clusters[l.clusters.len() - 1]
+        out.w = last.x + last.advance
+    }
+    for i in 0..l.triangles.len() {
+        let t = l.triangles[i]
+        // An outline is set from the left edge of its letter.
+        let dx = l.clusters[t.cluster.to_u64()].x
+        out.tri.push([t.ax + dx, t.ay, t.bx + dx, t.by, t.cx + dx, t.cy])
+        out.flags.push(t.flags)
+    }
+    out
+}
+
+/// The same word in four times as many triangles, so that it bends in curves.
+priv fn supple(w: Word) -> Word {
+    let ab = ui.engine.TRI_SHARP_AB
+    let bc = ui.engine.TRI_SHARP_BC
+    let ca = ui.engine.TRI_SHARP_CA
+    let out = Word { tri: [], flags: [], w: w.w }
+    for i in 0..w.tri.len() {
+        let t = w.tri[i]
+        let f = w.flags[i]
+        let m: [f32; 6] = [(t[0] + t[2]) * 0.5, (t[1] + t[3]) * 0.5, (t[2] + t[4]) * 0.5, (t[3] + t[5]) * 0.5, (t[4] + t[0]) * 0.5, (t[5] + t[1]) * 0.5]
+        out.tri.push([t[0], t[1], m[0], m[1], m[4], m[5]])
+        out.flags.push((f & ab) | (f & ca) | bc)
+        out.tri.push([m[0], m[1], t[2], t[3], m[2], m[3]])
+        out.flags.push((f & ab) | (f & bc) | ca)
+        out.tri.push([m[4], m[5], m[2], m[3], t[4], t[5]])
+        out.flags.push((f & bc) | (f & ca) | ab)
+        out.tri.push([m[0], m[1], m[2], m[3], m[4], m[5]])
+        out.flags.push(ab | bc | ca)
+    }
+    out
+}
+
+/// Where the eye is: the point in the middle of the frame, and how close.
+@derive(Copy)
+priv struct Cam { x: f32 = 480.0, y: f32 = 270.0, z: f32 = 1.0 }
+priv fn Cam.sx(c: Cam, x: f32) -> f32 { 480.0 + (x - c.x) * c.z }
+priv fn Cam.sy(c: Cam, y: f32) -> f32 { 270.0 + (y - c.y) * c.z }
+
+/// How a word lies. `sag` is how far a weight at `sag_x` presses it down.
+@derive(Copy)
+priv struct Lay {
+    x: f32 = 480.0
+    y: f32 = 270.0
+    size: f32 = 100.0
+    /// 0 sets it from the left, 0.5 in the middle.
+    align: f32 = 0.5
+    top: ui.Color = EMBER
+    foot: ui.Color = CRIMSON
+    alpha: f32 = 1.0
+    sag: f32 = 0.0
+    sag_x: f32 = 480.0
+    stretch: f32 = 1.0
+    tall: f32 = 1.0
+}
+
+priv fn sagging(l: Lay, x: f32) -> f32 {
+    if l.sag == 0.0 { return 0.0 }
+    let d = (x - l.sag_x) / 118.0
+    l.sag * std.f32.exp(1.0 - std.f32.sqrt(1.0 + d * d * 1.7))
+}
+
+priv fn put(mut stage: bloodshot.Stage, w: Word, l: Lay, cam: Cam) {
+    if l.alpha <= 0.002 { return }
+    let k = l.size * 0.01
+    let left = l.x - w.w * k * l.stretch * l.align
+    for i in 0..w.tri.len() {
+        let t = w.tri[i]
+        let p: [f32; 6] = [0.0; 6]
+        let inks: [ui.Color; 3] = [l.top; 3]
+        for c in 0..3u64 {
+            let x = left + t[c * 2] * k * l.stretch
+            let y = l.y + t[c * 2 + 1] * k * l.tall + sagging(l, x)
+            p[c * 2] = std.f32.floor(cam.sx(x) * 32.0 + 0.5) / 32.0
+            p[c * 2 + 1] = (std.f32.floor(cam.sy(y) * 32.0) + 0.5) / 32.0
+            inks[c] = bloodshot.mix_color(l.foot, l.top, ui.clamp01(0.0 - t[c * 2 + 1] / 72.0))
+        }
+        stage.tri(ui.engine.tri_inst(p[0], p[1], p[2], p[3], p[4], p[5], inks[0], inks[1], inks[2], l.alpha, ui.engine.NO_CLIP, w.flags[i]))
+    }
+}
+
+/// The characters numbers need, each in a cell of the same width except the points.
+priv const SIGNS: str = "0123456789:. s"
+
+priv fn put_number(mut stage: bloodshot.Stage, signs: Vec<Word>, text: str, l: Lay, cam: Cam) {
+    let k = l.size * 0.01
+    let cell = signs[0].w
+    let all: f32 = 0.0
+    for i in 0..text.len() { all += number_cell(signs, cell, text.byte(i)) }
+    let x = l.x - all * k * l.align
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let w = number_cell(signs, cell, b)
+        let ix = sign_at(b)
+        put(mut stage, signs[ix], Lay { x: x + w * k * 0.5, align: 0.5, ..l }, cam)
+        x += w * k
+    }
+}
+priv fn sign_at(b: u8) -> u64 {
+    for i in 0..SIGNS.len() { if SIGNS.byte(i) == b { return i } }
+    12
+}
+priv fn number_cell(signs: Vec<Word>, cell: f32, b: u8) -> f32 {
+    if b >= '0' && b <= '9' { cell } else if b == ' ' { cell * 0.45 } else { signs[sign_at(b)].w }
+}
+
+priv fn block(mut stage: bloodshot.Stage, x: f32, y: f32, w: f32, h: f32, ink: ui.Color, alpha: f32) {
+    if w <= 0.0 || h <= 0.0 { return }
+    stage.fill_polygon([ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + w, y), ui.canvas.Pt.new(x + w, y + h), ui.canvas.Pt.new(x, y + h)], ink, alpha)
+}
+
+// ── Light ─────────────────────────────────────────────────────────────────────────────────────
+
+/// What every kernel here starts with. `p` is the pixel in points.
+priv const COMMON: str = "
+inline void pk_add(device uchar4 &dst, float3 light, float cover) {
+    float4 d = float4(dst.bgra) / 255.0f;
+    float3 c = bm_to_lin(d.rgb) * (1.0f - cover) + light;
+    c = c / max(1.0f, max(c.r, max(c.g, c.b)) * 0.82f + 0.18f);
+    dst = uchar4(float4(bm_to_srgb(c).bgr, mix(d.a, 1.0f, saturate(cover))) * 255.0f + 0.5f);
+}
+inline float pk_hash(float2 q) { return bm_u01(bm_hash32(uint(int(q.x) * 7919 + int(q.y) * 104729 + 13))); }
+"
+
+priv const ENTER: str = "(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    uint2 xy = uint2(u.x0, u.y0) + gid;
+    if (gid.x >= u.rw || gid.y >= u.rh || xy.x >= u.w || xy.y >= u.h) return;
+    float2 p = (float2(xy) + 0.5f) / u.scale;
+    device uchar4 &dst = img[xy.y * u.stride + xy.x];
+"
+
+/// The package: a glass box with a sound shut inside.
+/// 0 centre x, 1 centre y, 2 half its side, 3 light, 4 turn, 5 tip, 6 heat, 7 how loud, 8 roll.
+priv const BOX_MSL: str = "${COMMON}
+inline float3 pk_turn(float3 v, float a, float b, float c) {
+    float s = sin(c), k = cos(c);
+    v.xy = float2(k * v.x + s * v.y, -s * v.x + k * v.y);
+    s = sin(b); k = cos(b);
+    v.yz = float2(k * v.y + s * v.z, -s * v.y + k * v.z);
+    s = sin(a); k = cos(a);
+    v.xz = float2(k * v.x + s * v.z, -s * v.x + k * v.z);
+    return v;
+}
+inline float2 pk_edge(float3 h) {
+    float3 a = abs(h);
+    float hi = max(a.x, max(a.y, a.z));
+    float lo = min(a.x, min(a.y, a.z));
+    float mid = a.x + a.y + a.z - hi - lo;
+    float e = 1.0f - mid;
+    bool side = a.y < hi - 1e-4f;
+    float seam = side ? abs(h.y - 0.44f) : 9.0f;
+    return float2(e, seam);
+}
+kernel void pk_box${ENTER}
+    float S = u.params[2], heat = u.params[6], loud = u.params[7];
+    float gain = u.params[3] * u.alpha;
+    if (S <= 0.0f || gain <= 0.0f) return;
+    float2 c = p - float2(u.params[0], u.params[1]);
+    float3 hot = mix(float3(1.0f, 0.085f, 0.028f), float3(1.0f, 0.62f, 0.46f), heat);
+    float3 wine = float3(0.22f, 0.006f, 0.014f);
+    float3 sum = 0.0f; float cover = 0.0f;
+    float thin = max(0.016f, 0.42f / (S * u.scale));
+    for (int i = 0; i < 4; i++) {
+        float2 off = (float2(i & 1, i >> 1) - 0.5f) * 0.5f / u.scale;
+        float2 q = (c + off) / S;
+        float3 ro = pk_turn(float3(0.0f, 0.0f, 7.0f), u.params[4], u.params[5], u.params[8]);
+        float3 rd = pk_turn(normalize(float3(q.x, -q.y, -7.0f)), u.params[4], u.params[5], u.params[8]);
+        float3 inv = 1.0f / (rd + select(float3(1e-6f), float3(-1e-6f), rd < 0.0f));
+        float3 a = (-1.0f - ro) * inv, b = (1.0f - ro) * inv;
+        float3 lo = min(a, b), hi = max(a, b);
+        float t0 = max(lo.x, max(lo.y, lo.z)), t1 = min(hi.x, min(hi.y, hi.z));
+        if (t1 <= t0) continue;
+        cover += 0.25f;
+        float3 A = ro + rd * t0, B = ro + rd * t1;
+        float2 ea = pk_edge(A), eb = pk_edge(B);
+        float3 col = wine * (0.10f + 0.16f * (t1 - t0));
+        // Edges, near and far, and the seam of the lid.
+        col += hot * (1.5f * exp(-pow(ea.x / thin, 2.0f)) + 0.20f * exp(-ea.x * 9.0f));
+        col += hot * (0.42f * exp(-pow(eb.x / thin, 2.0f)) + 0.05f * exp(-eb.x * 7.0f));
+        col += hot * (0.95f * exp(-pow(ea.y / (thin * 0.8f), 2.0f)) + 0.26f * exp(-ea.y * 15.0f));
+        col += hot * 0.16f * exp(-pow(eb.y / thin, 2.0f));
+        // The top catches a little more light than the sides.
+        if (A.y > 0.999f) col += hot * (0.045f + 0.06f * saturate(A.x * 0.5f - A.z * 0.5f + 0.5f));
+        // The light in the middle.
+        float3 near = ro + rd * dot(-ro, rd);
+        float d2 = dot(near, near);
+        col += hot * (0.14f + 0.9f * heat) * exp(-d2 * (3.4f - 1.6f * heat));
+        // The sound, on a sheet through the middle.
+        float t = -ro.z / (abs(rd.z) < 1e-4f ? 1e-4f : rd.z);
+        float3 m = ro + rd * t;
+        if (t > t0 && t < t1 && abs(m.x) < 0.74f) {
+            float n = 19.0f;
+            float g = (m.x + 0.74f) / 1.48f * n;
+            float ix = floor(g);
+            float h = 0.10f + 0.52f * loud * abs(sin(ix * 1.7f + u.time_s * 3.1f) * sin(ix * 0.61f - u.time_s * 2.2f)) * exp(-pow((ix - 9.0f) / 7.5f, 2.0f));
+            float w = abs(fract(g) - 0.5f);
+            float on = smoothstep(0.30f, 0.24f, w) * smoothstep(0.02f, 0.0f, abs(m.y + 0.08f) - h);
+            col += mix(hot, float3(1.0f, 0.5f, 0.36f), 0.45f) * on * 0.95f;
+        }
+        // White hot right through.
+        col = mix(col, float3(1.0f, 0.70f, 0.55f) * (1.0f + 0.5f * exp(-ea.x * 6.0f)), smoothstep(0.55f, 1.0f, heat) * 0.9f);
+        sum += col * 0.25f;
+    }
+    float r = length(c) / S;
+    float halo = (0.050f + 0.30f * heat) * exp(-max(r - 0.8f, 0.0f) * 1.5f) + (0.02f + 0.05f * heat) * exp(-max(r - 0.8f, 0.0f) * 0.42f);
+    float3 light = sum + mix(hot, float3(1.0f, 0.12f, 0.05f), 0.7f) * halo * (1.0f - cover);
+    pk_add(dst, light * gain, cover * 0.86f * saturate(gain));
+}
+"
+
+/// A thin ring, and a star at its middle.
+/// 0 x, 1 y, 2 radius, 3 light, 4 width, 5 star's reach, 6 star's light, 7 glow.
+priv const RING_MSL: str = "${COMMON}
+kernel void pk_ring${ENTER}
+    float2 c = p - float2(u.params[0], u.params[1]);
+    float r = length(c), w = max(u.params[4], 0.3f);
+    float3 hot = float3(1.0f, 0.13f, 0.05f), white = float3(1.0f, 0.74f, 0.6f);
+    float d = abs(r - u.params[2]);
+    float3 light = hot * u.params[3] * (exp(-pow(d / w, 2.0f)) + 0.16f * exp(-d / (w * 9.0f)));
+    float reach = u.params[5];
+    if (reach > 0.0f) {
+        float2 a = abs(c);
+        float arms = exp(-pow(a.y / 0.55f, 2.0f)) * pow(saturate(1.0f - a.x / reach), 2.0f)
+            + exp(-pow(a.x / 0.55f, 2.0f)) * pow(saturate(1.0f - a.y / reach), 2.0f);
+        light += white * arms * u.params[6] + hot * 0.5f * u.params[6] * exp(-r / (reach * 0.22f));
+    }
+    light += float3(1.0f, 0.045f, 0.03f) * u.params[7] * exp(-r / 120.0f);
+    pk_add(dst, light * u.alpha, 0.0f);
+}
+"
+
+/// 242 sounds, 22 across and 11 down.
+/// 0 eye x and 1 eye y in tiles, 2 points a tile, 3 how many are lit, 4 light, 5 how far tile one is drawn, 6 blaze.
+priv const WALL_MSL: str = "${COMMON}
+kernel void pk_wall${ENTER}
+    float z = u.params[2];
+    float2 g = (p - float2(480.0f, 270.0f)) / z + float2(u.params[0], u.params[1]);
+    float2 cell = floor(g);
+    if (cell.x < 0.0f || cell.y < 0.0f || cell.x > 21.0f || cell.y > 10.0f) return;
+    float2 f = g - cell;
+    int i = int(cell.y) * 22 + int(cell.x);
+    int rank = ((i - 121 + 242) * 97) % 242;
+    float age = u.params[3] - float(rank);
+    if (age <= 0.0f) return;
+    float pick = pk_hash(float2(float(i), 3.0f));
+    float seed = pk_hash(float2(float(i), 9.0f)) * 60.0f;
+    float px = 1.0f / (z * u.scale);
+    float n = 26.0f;
+    float2 q = (f - float2(0.11f, 0.17f)) / float2(0.78f, 0.52f);
+    float3 hot = mix(float3(1.0f, 0.17f, 0.06f), float3(0.80f, 0.028f, 0.045f), saturate(q.y));
+    float3 light = 0.0f;
+    float open = rank == 0 ? u.params[5] : 1.0f;
+    if (q.x >= 0.0f && q.x < 1.0f && q.x < open) {
+        float bx = q.x * n, ix = floor(bx), v = ix / n;
+        float a = abs(sin(ix * 1.31f + seed)) * 0.55f + 0.45f * abs(sin(ix * 0.57f + seed * 1.7f));
+        float env;
+        if (rank == 0 || pick < 0.10f) env = 0.55f + 0.45f * sin(v * 9.0f + seed);              // a song
+        else if (pick < 0.42f) env = exp(-v * 3.6f) * 1.15f;                                      // an effect
+        else env = smoothstep(0.15f, 0.7f, abs(sin(v * 7.5f + seed))) * (1.0f - 0.5f * v);        // a voice
+        float h = max(0.03f, 0.5f * a * env);
+        float wide = 0.34f, soft = px * n / 0.78f;
+        float on = smoothstep(wide + soft, wide - soft, abs(fract(bx) - 0.5f));
+        float sy = px / 0.52f;
+        on *= smoothstep(sy, -sy, abs(q.y - 0.5f) - h);
+        light += hot * on;
+        if (rank == 0) light += float3(1.0f, 0.55f, 0.4f) * smoothstep(0.05f, 0.0f, open - q.x) * on * step(open, 0.999f);
+    }
+    // A line under it, like a label.
+    float2 l = f - float2(0.11f, 0.80f);
+    float len = 0.18f + 0.40f * pk_hash(float2(float(i), 21.0f));
+    if (l.x > 0.0f && l.x < len * open && l.y > 0.0f && l.y < 0.035f) light += float3(0.32f, 0.018f, 0.022f) * step(0.35f, fract(l.x * 38.0f / max(1.0f, 60.0f / z)));
+    // New ones flare.
+    float born = exp(-age * 0.16f);
+    light *= 1.0f + (rank == 0 ? 0.0f : 2.4f * born);
+    light += hot * 0.045f * born * step(1.0f, float(rank));
+    light *= u.params[4] * (1.0f + u.params[6]);
+    float2 away = (p - float2(u.params[8], u.params[9])) / max(u.params[10], 1.0f);
+    light *= 1.0f - 0.85f * u.params[7] * exp(-pow(length(away * float2(0.75f, 1.2f)), 4.0f));
+    pk_add(dst, light * u.alpha, 0.0f);
+}
+"
+
+/// A pool that mirrors everything above it. 0 the water line, 1 chop, 2 light, 3 where it was struck, 4 how long ago.
+priv const POOL_MSL: str = "${COMMON}
+kernel void pk_pool(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]],
+                    const device uchar4 *src [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    uint2 xy = uint2(u.x0, u.y0) + gid;
+    if (gid.x >= u.rw || gid.y >= u.rh || xy.x >= u.w || xy.y >= u.h) return;
+    float2 p = (float2(xy) + 0.5f) / u.scale;
+    float y0 = u.params[0], d = p.y - y0;
+    if (d <= 0.0f) return;
+    float far = 1.0f / (0.12f + d / 230.0f);
+    float t = u.time_s;
+    float2 w = float2((p.x - 480.0f) * far * 0.012f, far * 5.0f);
+    float chop = u.params[1];
+    float sway = sin(w.y * 2.6f + t * 1.9f + 1.3f * sin(w.x * 1.6f + t * 0.7f)) + 0.6f * sin(w.y * 4.9f - t * 2.7f + w.x * 2.1f);
+    // Rings from where the drop came down.
+    float2 e = float2(p.x - u.params[3], d * 3.4f);
+    float r = length(e), age = u.params[4];
+    float ring = 0.0f;
+    if (age > 0.0f) {
+        float front = age * 330.0f;
+        ring = sin((r - front) * 0.085f) * exp(-pow((r - front) / 120.0f, 2.0f)) * exp(-age * 0.75f);
+    }
+    float2 from = float2(p.x + (sway * chop + ring * 13.0f) * (0.35f + d / 120.0f), y0 - d * 1.04f + (sway * chop * 0.9f + ring * 15.0f) * (0.3f + d / 170.0f));
+    float2 s = clamp(from * u.scale - 0.5f, float2(0.0f), float2(u.w - 2u, y0 * u.scale - 2.0f));
+    uint2 b = uint2(s); float2 f = fract(s);
+    #define PK_AT(X, Y) bm_to_lin(float4(src[(Y) * u.stride + (X)].bgra).rgb / 255.0f)
+    float3 c = mix(mix(PK_AT(b.x, b.y), PK_AT(b.x + 1, b.y), f.x), mix(PK_AT(b.x, b.y + 1), PK_AT(b.x + 1, b.y + 1), f.x), f.y);
+    float fade = 0.56f * exp(-d / 78.0f);
+    float3 glint = float3(1.0f, 0.06f, 0.035f) * (0.020f * max(sway, 0.0f) * exp(-d / 120.0f) + 0.16f * max(ring, 0.0f));
+    float3 out = (c * float3(1.0f, 0.55f, 0.55f) * fade + glint) * u.params[2];
+    float line = exp(-d / 1.2f) * 0.10f;
+    out += float3(1.0f, 0.05f, 0.03f) * line * u.params[2] * exp(-pow((p.x - 480.0f) / 330.0f, 2.0f));
+    img[xy.y * u.stride + xy.x] = uchar4(uchar3(bm_to_srgb(out).bgr * 255.0f + 0.5f), 255);
+}
+"
+
+@derive(Copy)
+priv struct Kernels { package: bloodshot.gpu.ShaderId, ring: bloodshot.gpu.ShaderId, wall: bloodshot.gpu.ShaderId, pool: bloodshot.gpu.ShaderId }
+
+@derive(Copy)
+priv struct Package { x: f32, y: f32, half: f32, light: f32 = 1.0, turn: f32 = 0.6, tip: f32 = 0.42, heat: f32 = 0.0, loud: f32 = 1.0, roll: f32 = 0.0 }
+
+priv fn put_package(mut stage: bloodshot.Stage, k: Kernels, b: Package, now: f32) {
+    let q = bloodshot.gpu.CustomParams.zero().vec4(0, b.x, b.y, b.half, b.light).vec4(4, b.turn, b.tip, b.heat, b.loud).set(8, b.roll)
+    stage.shader(stage.canvas, k.package.stamp(q), now, 1.0)
+}
+
+@derive(Copy)
+priv struct Ring { x: f32, y: f32, r: f32 = 0.0, light: f32 = 0.0, width: f32 = 1.0, reach: f32 = 0.0, star: f32 = 0.0, glow: f32 = 0.0 }
+
+priv fn put_ring(mut stage: bloodshot.Stage, k: Kernels, b: Ring) {
+    let q = bloodshot.gpu.CustomParams.zero().vec4(0, b.x, b.y, b.r, b.light).vec4(4, b.width, b.reach, b.star, b.glow)
+    stage.shader(stage.canvas, k.ring.stamp(q), 0.0, 1.0)
+}
+
+/// Blood's drop, its belly's middle at `x`, `y`.
+priv fn put_drop(mut stage: bloodshot.Stage, x: f32, y: f32, h: f32, now: f32, alpha: f32) {
+    let w = h * 0.752 / 0.98272
+    stage.shader(ui.Rect.new(x - w * 0.5, y - h * 0.64, w, h), bloodshot.gpu.ShaderKind.CausticDrop { time_scale: 1.0 }, now, alpha)
+}
+
+priv fn mist(mut stage: bloodshot.Stage, x: f32, y: f32, wine: f32, emerge: f32, pulse: bloodshot.gpu.InkPulse, now: f32) {
+    let water = bloodshot.gpu.InkWater.new().with_drop(x, y).boosted(wine, 1.6).emerged(emerge).with_ground(ui.Color.srgb(4u8, 2u8, 3u8, 1.0)).with_pulse(0, pulse)
+    stage.ink_water(stage.canvas, water, now + 6.0)
+}
+
+// ── The film ──────────────────────────────────────────────────────────────────────────────────
+
+pub struct Film {
+    kernels: Kernels
+    signs: Vec<Word>
+    words: Vec<Word>
+}
+
+// Places in `Film.words`.
+priv const W_FILE: u64 = 0
+priv const W_SONGS: u64 = 1
+priv const W_SEALED: u64 = 2
+priv const W_TRACKS: u64 = 3
+priv const W_AUDIO: u64 = 4
+priv const W_CONVERTED: u64 = 5
+priv const W_FLAC: u64 = 6
+priv const W_MP3: u64 = 7
+priv const W_WAV: u64 = 8
+priv const W_441: u64 = 9
+priv const W_48: u64 = 10
+priv const W_96: u64 = 11
+priv const W_128: u64 = 12
+priv const W_192: u64 = 13
+priv const W_256: u64 = 14
+priv const W_320: u64 = 15
+priv const W_KEEP: u64 = 16
+priv const W_LOSSLESS: u64 = 17
+priv const W_SMALL: u64 = 18
+priv const W_AS_IS: u64 = 19
+priv const W_MAC: u64 = 20
+priv const W_WIN: u64 = 21
+priv const W_LINUX: u64 = 22
+priv const W_NAME: u64 = 23
+priv const W_WHAT: u64 = 24
+priv const W_BLOOD: u64 = 25
+priv const W_MACHINE: u64 = 26
+
+priv const TEXTS: [(str, u8, f32); 27] = [
+    ("music.pck", MONO, 0.0), ("There are 12 songs in here.", MONO, 0.0), ("SEALED", SERIF, 0.0)
+    ("tracks in three packages", MONO, 0.0), ("of audio", MONO, 0.0), ("to convert all of it", MONO, 0.0)
+    ("FLAC", SERIF, 0.0), ("MP3", SERIF, 0.0), ("WAV", SERIF, 0.0)
+    ("44.1 kHz", MONO, 0.0), ("48 kHz", MONO, 0.0), ("96 kHz", MONO, 0.0)
+    ("128 kbps", MONO, 0.0), ("192 kbps", MONO, 0.0), ("256 kbps", MONO, 0.0), ("320 kbps", MONO, 0.0)
+    ("keep the WAV", MONO, 0.0), ("lossless", MONO, 0.0), ("small", MONO, 0.0), ("unchanged", MONO, 0.0)
+    ("macOS", SERIF, 0.0), ("Windows", SERIF, 0.0), ("Linux", SERIF, 0.0)
+    ("PCK EXTRACTOR", HEAVY, 0.0), ("Get the audio out of Wwise .pck files.", MONO, 0.0), ("Written in Blood.", MONO, 0.0)
+    ("Measured on an Apple M6", MONO, 0.0)
+]
+
+impl bloodshot.Painter for Film {
+    fn draw(r: Film, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if t < at(SEALED) { shut(r, t, mut stage) }
+            else if t < at(DROP) { sealed(r, t, mut stage) }
+            else if t < at(WALL) { strike(r, t, mut stage) }
+            else if t < at(APP) { wall(r, t, mut stage, mut v) }
+            else if t < at(TIME) { app(r, t, mut stage, mut v) }
+            else if t < at(FORMATS) { time(r, t, mut stage) }
+            else if t < at(SYSTEMS) { formats(r, t, mut stage) }
+            else if t < at(DARK) { systems(r, t, mut stage) }
+            else if t >= at(TITLE) {
+                title(r, t, mut stage)
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+                captions(r, t, mut stage)
+                stage.layer_end(v)
+            }
+            else { block(mut stage, 0.0, 0.0, 960.0, 540.0, BLACK, 1.0) }
+        }
+    }
+}
+
+priv fn glow(mut stage: bloodshot.Stage, bloom: f32) {
+    stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+        bloom_threshold: 0.42, bloom_intensity: bloom, bloom_radius_px: 26.0, halation_intensity: bloom * 0.75
+        vignette: 0.22, ca_px: 0.6, grain: 0.012, grain_seed: 7u32
+    })
+}
+
+/// The package, turning in the dark.
+priv fn shut(r: Film, t: u64, mut stage: bloodshot.Stage) {
+    let now = bloodshot.secs(t)
+    glow(mut stage, 0.30)
+    let come = over(t, 0.4, 3.0, .Smoothstep)
+    mist(mut stage, 480.0, 235.0, 2.4, come, bloodshot.gpu.InkPulse.fired(480.0, 235.0, 2.0, now, 0.5), now)
+    let near = mix(92.0, 112.0, now / 4.0)
+    put_package(mut stage, r.kernels, Package {
+        x: 480.0, y: 228.0, half: near, light: come, turn: 0.98 - now * 0.17, tip: 0.40 + 0.05 * std.f32.sin(now * 0.9), loud: 0.35 + 0.65 * over(t, 2.0, 4.0, .Smoothstep)
+    }, now)
+    let cam = Cam {}
+    let a = over(t, 2.0, 0.6, bloodshot.Ease.snap())
+    put(mut stage, r.words[W_FILE], Lay { y: 446.0 + 8.0 * (1.0 - a), size: 25.0, top: PAPER, foot: PAPER, alpha: a, ..Lay {} }, cam)
+    let b = over(t, 4.0, 0.6, bloodshot.Ease.snap())
+    put(mut stage, r.words[W_SONGS], Lay { y: 480.0 + 8.0 * (1.0 - b), size: 17.0, top: DIM, foot: DIM, alpha: b, ..Lay {} }, cam)
+}
+
+/// How far a word gives under a weight `s` seconds after it lands: down, and a wobble.
+priv fn give(s: f32, depth: f32) -> f32 { if s <= 0.0 { 0.0 } else { depth * (1.0 - std.f32.exp(0.0 - 7.5 * s) * std.f32.cos(15.0 * s)) } }
+
+/// It falls on a word, and the word gives.
+priv fn sealed(r: Film, t: u64, mut stage: bloodshot.Stage) {
+    let now = bloodshot.secs(t)
+    let since = secs_since(t, LAND)
+    glow(mut stage, 0.42)
+    mist(mut stage, 480.0, 250.0, 2.6, 1.0, bloodshot.gpu.InkPulse.fired(480.0, 220.0, 5.0, now, 1.0), now)
+    // Close in on the blow, then ease out to see the whole word.
+    let push = over(t, 8.0, 2.0, bloodshot.Ease.exit())
+    let back = over(t, 10.5, 1.8, bloodshot.Ease.whip())
+    let cam = Cam { x: 480.0, y: mix(mix(270.0, 250.0, push), 262.0, back), z: mix(mix(1.0, 1.42, push), 0.94, back) }
+    let size: f32 = 210.0
+    let base: f32 = 372.0
+    let cap = base - size * 0.714
+    let sag = give(since, 50.0)
+    let come = over(t, 8.0, 0.9, bloodshot.Ease.snap())
+    put(mut stage, r.words[W_SEALED], Lay { y: base, size, sag, alpha: come, tall: 1.0, ..Lay {} }, cam)
+    let fall = ui.clamp01((now * 2.0 - 8.7) / 1.3)
+    let half: f32 = 25.0
+    let y = mix(0.0 - 60.0, cap - half * 1.18, fall * fall) + sag
+    put_package(mut stage, r.kernels, Package {
+        x: cam.sx(480.0), y: cam.sy(y), half: half * cam.z, turn: 0.75, tip: 0.42, heat: 0.50 + 0.4 * bloodshot.flash(t, at(LAND), bloodshot.ms(500)), roll: 0.9 * (1.0 - fall)
+    }, now)
+    if since > 0.0 {
+        let u = 1.0 - std.f32.exp(0.0 - since * 2.6)
+        put_ring(mut stage, r.kernels, Ring {
+            x: cam.sx(480.0), y: cam.sy(y), r: (30.0 + 300.0 * u) * cam.z, light: 0.75 * (1.0 - u) + 0.05, width: 1.0
+            reach: 74.0 * cam.z, star: 0.25 + 0.9 * std.f32.exp(0.0 - since * 3.0), glow: 0.22 * std.f32.exp(0.0 - since * 5.0)
+        })
+    }
+}
+
+/// Blood's drop comes down on it.
+priv fn strike(r: Film, t: u64, mut stage: bloodshot.Stage) {
+    let now = bloodshot.secs(t)
+    let since = secs_since(t, STRIKE)
+    let after = ui.clamp01(since / 0.5)
+    glow(mut stage, 0.42 + 0.6 * after)
+    mist(mut stage, 480.0, 240.0, 2.8, 1.0, bloodshot.gpu.InkPulse.fired(480.0, 270.0, 8.0, now, 1.0), now)
+    let shake = std.f32.exp(0.0 - since * 7.0) * (if since > 0.0 { 1.0 } else { 0.0 })
+    let push = over(t, 14.0, 2.0, bloodshot.Ease.exit())
+    let half = mix(88.0, 104.0, push) + 34.0 * after * after * after
+    let cy: f32 = 330.0 + 14.0 * shake * std.f32.cos(since * 60.0)
+    let top = cy - half * 1.24
+    let fall = ui.clamp01((now * 2.0 - 14.35) / 1.65)
+    if since <= 0.0 { put_drop(mut stage, 480.0, mix(0.0 - 130.0, top - 24.0, fall * fall), mix(116.0, 134.0, fall), now, 1.0) }
+    put_package(mut stage, r.kernels, Package {
+        x: 480.0, y: cy, half, turn: 0.55, tip: 0.44, heat: if since > 0.0 { 0.34 + 0.66 * after } else { 0.0 }, loud: 1.0 + 1.0 * after
+    }, now)
+    if since > 0.0 {
+        put_ring(mut stage, r.kernels, Ring {
+            x: 480.0, y: top + 6.0, r: 40.0 + 900.0 * since, light: 0.9 * (1.0 - after * 0.7), width: 1.6
+            reach: 130.0 + 420.0 * after, star: 0.9 + 0.8 * after, glow: 0.35 + 0.8 * after * after
+        })
+    }
+}
+
+/// Everything that was in it.
+priv fn wall(r: Film, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let now = bloodshot.secs(t)
+    glow(mut stage, 0.36)
+    mist(mut stage, 480.0, 270.0, 1.5, 1.0, bloodshot.gpu.InkPulse.none(), now)
+    let out = over(t, 18.4, 3.2, bloodshot.Ease.whip())
+    // Even steps in how much is in view, not in how large a tile is.
+    let z = 620.0 * std.f32.exp(std.f32.ln(40.5 / 620.0) * out)
+    let lit = 1.0 + 241.0 * over(t, 18.6, 3.4, .CubicInOut)
+    let dim = mix(1.0, 0.30, over(t, 20.9, 0.9, .Smoothstep))
+    let show = over(t, 18.7, 0.6, bloodshot.Ease.snap())
+    let big = over(t, 20.9, 1.0, bloodshot.Ease.whip())
+    let q = bloodshot.gpu.CustomParams.zero()
+        .vec4(8, mix(110.0, 480.0, big), mix(462.0, 280.0, big), mix(96.0, 215.0, big), 0.0)
+        .vec4(0, mix(11.5, 11.0, out), mix(5.48, 5.5, out), z, lit)
+        .vec4(4, 0.95 * dim, over(t, 17.0, 1.3, .Linear), 1.6 * bloodshot.flash(t, at(WALL), bloodshot.ms(300)), show)
+    stage.shader(stage.canvas, r.kernels.wall.stamp(q), now, 1.0)
+    let l = Lay {
+        x: mix(56.0, 480.0, big), y: mix(490.0, 330.0, big), size: mix(84.0, 250.0, big), align: 0.5 * big, alpha: show, ..Lay {}
+    }
+    let n = lit.to_u64()
+    // Layers go over the kernels; what is in none goes under them.
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+    put_number(mut stage, r.signs, "$n", l, Cam {})
+    let says = over(t, 21.7, 0.6, bloodshot.Ease.snap())
+    put(mut stage, r.words[W_TRACKS], Lay { y: 388.0 + 8.0 * (1.0 - says), size: 24.0, top: PAPER, foot: PAPER, alpha: says, ..Lay {} }, Cam {})
+    stage.layer_end(v)
+}
+
+// The app's window is 1000 x 680 points; `S` is how large the film shows it at rest.
+priv const S: f32 = 0.74
+
+priv fn spot(x: f32, y: f32, k: f32, dx: f32, dy: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x + dx * k, y + dy * k) }
+
+priv fn pointer(mut stage: bloodshot.Stage, x: f32, y: f32, k: f32) {
+    // A rim, then the arrow itself.
+    for (grow, ink) in [(1.5f32, ui.Color.srgb(12u8, 10u8, 10u8, 1.0)), (0.0f32, PAPER)] {
+        let g = grow
+        stage.fill_polygon([spot(x, y, k, 0.0 - g * 0.7, 0.0 - g * 1.7), spot(x, y, k, 12.2 + g * 1.6, 12.2 + g * 0.6), spot(x, y, k, 4.6, 13.0 + g * 0.4), spot(x, y, k, 0.0 - g * 0.7, 17.0 + g * 1.7)], ink, 1.0)
+        stage.fill_polygon([spot(x, y, k, 3.0 - g, 11.0), spot(x, y, k, 6.0 + g * 0.8, 10.0), spot(x, y, k, 9.4 + g, 18.2 + g * 0.3), spot(x, y, k, 6.4 - g * 0.6, 19.4 + g)], ink, 1.0)
+    }
+}
+
+/// The real app, over a real run.
+priv fn app(r: Film, t: u64, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let now = bloodshot.secs(t)
+    glow(mut stage, 0.10)
+    let press = at(PRESS)
+    mist(mut stage, 480.0, 300.0, 2.0, 1.0, bloodshot.gpu.InkPulse.fired(480.0, 270.0, 14.0, now, 0.8), now)
+
+    // Where the eye is, in window points.
+    let come = over(t, 24.0, 1.8, bloodshot.Ease.snap())
+    let to_list = over(t, 28.5, 1.6, bloodshot.Ease.whip())
+    let to_button = over(t, 31.3, 1.7, bloodshot.Ease.whip())
+    let to_all = over(t, 34.15, 1.1, bloodshot.Ease.snap())
+    let to_result = over(t, 37.4, 1.4, bloodshot.Ease.whip())
+    let x = mix(mix(mix(mix(500.0, 372.0, to_list), 700.0, to_button), 500.0, to_all), 306.0, to_result)
+    let y = mix(mix(mix(mix(340.0, 222.0, to_list), 470.0, to_button), 340.0, to_all), 560.0, to_result)
+    let z = mix(mix(mix(mix(S, 1.24, to_list), 1.22, to_button), S, to_all), 1.55, to_result) * mix(0.86, 1.0, come)
+    let ox = 480.0 - x * z
+    let oy = 270.0 - y * z + 46.0 * (1.0 - come)
+
+    let slot = if t < at(27) { SLOT_EMPTY } else if t < at(RELEASE) { SLOT_HOVER } else if t < press { SLOT_LIST }
+        else {
+            let i = (t - press) / bloodshot.ms(33)
+            if i < RUN_PICTURES { SLOT_RUN + i.to_u32() } else { SLOT_DONE }
+        }
+    let f = ui.Rect.new(ox, oy, 1000.0 * z, 680.0 * z)
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: come })
+    block(mut stage, f.x - 1.0, f.y - 1.0, f.w + 2.0, f.h + 2.0, BAR, 0.9)
+    // The frame crops it on purpose where the eye is close. In two halves, since a clip as large as
+    // the frame counts as none.
+    let top = std.f32.max(f.y, 0.0)
+    let tall = std.f32.min(f.y + f.h, 540.0) - top
+    let left = std.f32.max(f.x, 0.0)
+    let right = std.f32.min(f.x + f.w, 960.0)
+    stage.image_clipped(slot, f, ui.Rect.new(left, top, 480.0 - left, tall), 1.0, false)
+    stage.image_clipped(slot, f, ui.Rect.new(480.0, top, right - 480.0, tall), 1.0, false)
+    stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+        radius_px: 90.0, spread_px: 2.0, dx_px: 0.0, dy_px: 8.0, tint: ui.Color.srgb(196u8, 16u8, 34u8, 0.26)
+    }))
+    stage.layer_end(v)
+
+    // The hand: brings the files, then goes to the button.
+    let bring = over(t, 25.4, 2.2, bloodshot.Ease.whip())
+    let go = over(t, 31.4, 1.8, bloodshot.Ease.whip())
+    let leave = over(t, 35.0, 1.2, bloodshot.Ease.exit())
+    let px = mix(mix(mix(1420.0, 520.0, bring), 940.0, go), 1240.0, leave)
+    let py = mix(mix(mix(560.0, 330.0, bring), 640.0, go), 760.0, leave)
+    let down = bloodshot.flash(t, press, bloodshot.ms(160))
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+    let hx = ox + px * z
+    let hy = oy + py * z
+    let held = 1.0 - over(t, 28.0, 0.35, bloodshot.Ease.exit())
+    if held > 0.0 {
+        for (i, name) in [(2u64, W_FILE), (1u64, W_FILE), (0u64, W_FILE)] {
+            let k = i.to_f32()
+            let cx = hx + 12.0 + k * 9.0
+            let cy = hy + 14.0 + k * 9.0 + 10.0 * (1.0 - held)
+            block(mut stage, cx - 1.0, cy - 1.0, 118.0, 34.0, bloodshot.mix_color(CRIMSON, BLACK, k * 0.25), held)
+            block(mut stage, cx, cy, 116.0, 32.0, ui.Color.srgb(24u8, 12u8, 14u8, 1.0), held)
+            if i == 0 { put(mut stage, r.words[name], Lay { x: cx + 14.0, y: cy + 21.0, size: 16.0, align: 0.0, top: PAPER, foot: PAPER, alpha: held, ..Lay {} }, Cam {}) }
+        }
+    }
+    pointer(mut stage, hx, hy, 1.35 * (1.0 - 0.14 * down))
+    stage.layer_end(v)
+    if t >= press { put_ring(mut stage, r.kernels, Ring { x: hx, y: hy, r: 10.0 + 500.0 * bloodshot.secs(t - press), light: 0.5 * bloodshot.flash(t, press, bloodshot.ms(500)), width: 1.2 }) }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// 31:09 of audio in 1.5 s.
+priv fn time(r: Film, t: u64, mut stage: bloodshot.Stage) {
+    let now = bloodshot.secs(t)
+    let hit = at(44)
+    glow(mut stage, 0.46)
+    mist(mut stage, 480.0, 280.0, 2.6, 1.0, bloodshot.gpu.InkPulse.fired(480.0, 270.0, 22.0, now, 1.0), now)
+    let run = over(t, 42.6, 1.4, .CubicIn)
+    let kick = bloodshot.flash(t, hit, bloodshot.ms(420))
+    let cam = Cam { x: 480.0, y: 270.0, z: mix(1.0, 1.06, over(t, 41.0, 6.0, .Linear)) + 0.10 * kick }
+    let l = Lay { y: 330.0, size: 260.0, ..Lay {} }
+    if t < hit {
+        // From 31:09 down.
+        let left = 1869.0 * (1.0 - run)
+        let s = left.to_u64()
+        put_number(mut stage, r.signs, "${two(s / 60)}:${two(s % 60)}", l, cam)
+        let a = over(t, 41.2, 0.5, bloodshot.Ease.snap()) * (1.0 - over(t, 42.7, 0.5, .Linear))
+        put(mut stage, r.words[W_AUDIO], Lay { y: 398.0, size: 26.0, top: PAPER, foot: PAPER, alpha: a, ..Lay {} }, cam)
+    } else {
+        put_number(mut stage, r.signs, "1.5 s", l, cam)
+        let a = over(t, 44.3, 0.5, bloodshot.Ease.snap())
+        put(mut stage, r.words[W_CONVERTED], Lay { y: 398.0, size: 26.0, top: PAPER, foot: PAPER, alpha: a, ..Lay {} }, cam)
+        put(mut stage, r.words[W_MACHINE], Lay { y: 474.0, size: 17.0, top: DIM, foot: DIM, alpha: a, ..Lay {} }, Cam {})
+        put_ring(mut stage, r.kernels, Ring { x: 480.0, y: 270.0, r: 60.0 + 620.0 * (1.0 - std.f32.exp(0.0 - secs_since(t, 44) * 2.4)), light: 0.7 * bloodshot.flash(t, hit, bloodshot.ms(1100)), width: 1.1, glow: 0.4 * kick })
+    }
+}
+
+/// One line of settings. `on` puts the bar behind it.
+priv fn setting(mut stage: bloodshot.Stage, w: Word, y: f32, on: f32, come: f32) {
+    let ink = bloodshot.mix_color(DIM, PAPER, on)
+    put(mut stage, w, Lay { x: 96.0, y, size: 25.0, align: 0.0, top: ink, foot: ink, alpha: come, ..Lay {} }, Cam {})
+}
+
+/// Four beats for each format: its settings, and what they do to the word.
+priv fn formats(r: Film, t: u64, mut stage: bloodshot.Stage) {
+    let now = bloodshot.secs(t)
+    let which = (t - at(FORMATS)) / at(4)
+    let first = FORMATS + which * 4
+    let b = first.to_f32()
+    glow(mut stage, 0.40)
+    mist(mut stage, 640.0, 260.0, 2.3, 1.0, bloodshot.gpu.InkPulse.fired(640.0, 260.0, bloodshot.secs(at(first)), now, 0.9), now)
+    let come = over(t, b, 0.5, bloodshot.Ease.snap())
+    let lines: [u64; 4] = if which == 0 { [W_441, W_48, W_96, W_96] } else if which == 1 { [W_128, W_192, W_256, W_320] } else { [W_KEEP, W_KEEP, W_KEEP, W_KEEP] }
+    let n: u64 = if which == 0 { 3 } else if which == 1 { 4 } else { 1 }
+    // The bar steps down a line on each beat, and the word answers.
+    let pos: f32 = 0.0
+    for i in 1..n { pos += over(t, b + 0.6 + i.to_f32() * 0.7, 0.36, bloodshot.Ease.snap()) }
+    let top = 270.0 - (n.to_f32() - 1.0) * 21.0 + 8.0
+    let bar = top + pos * 42.0
+    block(mut stage, 80.0, bar - 29.0, 178.0 * come + (if which == 2 { 44.0 } else { 0.0 }), 40.0, BAR, 0.95)
+    for i in 0..n {
+        let near = 1.0 - ui.clamp01((pos - i.to_f32()).abs())
+        setting(mut stage, r.words[lines[i]], top + i.to_f32() * 42.0, near, come)
+    }
+    let full = if n > 1 { pos / (n.to_f32() - 1.0) } else { 1.0 }
+    let (word, note) = if which == 0 { (W_FLAC, W_LOSSLESS) } else if which == 1 { (W_MP3, W_SMALL) } else { (W_WAV, W_AS_IS) }
+    let tall = if which == 0 { mix(0.62, 1.12, full) } else { 1.0 }
+    let wide = if which == 1 { mix(0.66, 1.16, full) } else { 1.0 }
+    let size: f32 = if which == 1 { 236.0 } else { 220.0 }
+    let foot = 350.0 + (tall - 1.0) * 60.0
+    put(mut stage, r.words[word], Lay { x: 640.0, y: foot, size, tall, stretch: wide * mix(0.92, 1.0, come), alpha: come, ..Lay {} }, Cam {})
+    let says = over(t, b + 0.5, 0.5, bloodshot.Ease.snap())
+    put(mut stage, r.words[note], Lay { x: 640.0, y: foot + 44.0, size: 23.0, top: PAPER, foot: PAPER, alpha: says, ..Lay {} }, Cam {})
+}
+
+/// Where it runs.
+priv fn systems(r: Film, t: u64, mut stage: bloodshot.Stage) {
+    let now = bloodshot.secs(t)
+    glow(mut stage, 0.42)
+    mist(mut stage, 480.0, 270.0, 2.4, 1.0, bloodshot.gpu.InkPulse.fired(480.0, 270.0, bloodshot.secs(at(SYSTEMS + 3)), now, 1.0), now)
+    let cam = Cam { z: mix(1.0, 1.05, over(t, 60.0, 5.0, .Linear)) }
+    for i in 0..3u64 {
+        let from = 60.0 + i.to_f32() * 1.5
+        let come = over(t, from, 0.55, bloodshot.Ease.snap())
+        let lit = 1.0 - 0.55 * over(t, from + 1.5, 0.4, .Linear) * (if i < 2 { 1.0 } else { 0.0 })
+        let back = over(t, 64.0, 0.4, .Linear)
+        put(mut stage, r.words[W_MAC + i], Lay { y: 176.0 + i.to_f32() * 144.0 + 26.0 * (1.0 - come), size: 150.0, alpha: come * mix(lit, 1.0, back), ..Lay {} }, cam)
+    }
+}
+
+/// The name, over a pool.
+priv fn title(r: Film, t: u64, mut stage: bloodshot.Stage) {
+    let now = bloodshot.secs(t)
+    let since = secs_since(t, NAME)
+    let line: f32 = 296.0
+    glow(mut stage, 0.34)
+    let end = 1.0 - over(t, 78.6, 1.4, .Linear)
+    mist(mut stage, 480.0, 220.0, 2.6 * end, over(t, 66.0, 2.0, .Smoothstep) * end, bloodshot.gpu.InkPulse.fired(480.0, 300.0, 34.0, now, 1.0), now)
+    let fall = ui.clamp01((now * 2.0 - 66.4) / 1.6)
+    if since <= 0.0 { put_drop(mut stage, 480.0, mix(0.0 - 80.0, line, fall * fall), 78.0, now, 1.0) }
+    else {
+        let rise = 1.0 - std.f32.exp(0.0 - since * 6.0) * std.f32.cos(since * 9.0)
+        // It comes up out of the water.
+        put(mut stage, r.words[W_NAME], Lay {
+            y: line - 14.0 + 170.0 * (1.0 - rise), size: 148.0, top: PAPER, foot: ui.Color.srgb(255u8, 206u8, 194u8, 1.0), alpha: end, ..Lay {}
+        }, Cam {})
+    }
+    let q = bloodshot.gpu.CustomParams.zero().vec4(0, line, 1.6 + 7.0 * std.f32.exp(0.0 - since * 1.6) * (if since > 0.0 { 1.0 } else { 0.0 }), end, 480.0).set(4, since)
+    stage.shader(stage.canvas, r.kernels.pool.stamp(q), now, 1.0)
+    if since > 0.0 { put_ring(mut stage, r.kernels, Ring { x: 480.0, y: line, reach: 420.0, star: 0.8 * std.f32.exp(0.0 - since * 5.0), glow: 0.5 * std.f32.exp(0.0 - since * 4.0) }) }
+}
+
+/// What goes under it.
+priv fn captions(r: Film, t: u64, mut stage: bloodshot.Stage) {
+    let end = 1.0 - over(t, 78.6, 1.4, .Linear)
+    let a = over(t, 70.0, 0.6, bloodshot.Ease.snap())
+    let b = over(t, 71.5, 0.6, bloodshot.Ease.snap())
+    put(mut stage, r.words[W_WHAT], Lay { y: 462.0 + 8.0 * (1.0 - a), size: 24.0, top: PAPER, foot: PAPER, alpha: a * end, ..Lay {} }, Cam {})
+    put(mut stage, r.words[W_BLOOD], Lay { y: 500.0 + 8.0 * (1.0 - b), size: 24.0, top: EMBER, foot: EMBER, alpha: b * end, ..Lay {} }, Cam {})
+}
+
+// ── Sound ─────────────────────────────────────────────────────────────────────────────────────
+
+priv fn cue(half_beats: u64) -> f64 { half_beats.to_f64() * 0.25 }
+
+/// Music and effects, on the same beats as the picture.
+priv fn soundtrack() -> audio.Buffer {
+    let key = audio.Key.d_minor()
+    let score = audio.Score.new(audio.Groove.straight(120.0), key, at(END))
+    score.space(3.2, 18.0, 0.55, 1.1)
+    let kit = audio.Rack.braun_kit()
+    let glass = audio.Rack.glass_fm_pluck()
+    let sub = audio.Rack.warm_analog_sub()
+    let dark = audio.ReeseTone { cutoff_hz: 260.0, detune_cents: 9.0 }
+    // Shut, and sealed: one low note, and a few bright ones.
+    score.reese(sub.room(0.5), 1u32, 2u32, "1~~~~~~~~~~~~~~~", "2", 1, 0.0, dark)
+    score.reese(sub.room(0.5), 3u32, 4u32, "1~~~~~~~6~~~~~~~", "2", 1, 0.0, dark)
+    score.pluck(glass.room(0.7), 1u32, 2u32, "....1.....5.....", "....4.....3.....", 5)
+    score.pluck(glass.room(0.7), 3u32, 4u32, "1.....5...3.....", "4.....3...3.....", 5)
+    // The wall fills.
+    score.pluck(glass.room(0.5), 5u32, 5u32, "....1.3.5.1.3.5.", "....5.5.6.6.7.7.", 4)
+    score.pluck(glass.room(0.5), 6u32, 6u32, "1353135313531353", "7667766787788778", 5)
+    score.bass(sub, 5u32, 6u32, "....1~~~1~~~1~~~", "....7...8...9...", 1, 0.0)
+    score.drums(kit, .ClosedHat, 6u32, 6u32, "x.x.x.x.x.xxxxxx", "3.3.4.4.4.445566")
+    // The app.
+    score.drums(kit, .Kick, 7u32, 10u32, "x...x...x...x...", "9...9...9...9...")
+    score.drums(kit, .ClosedHat, 7u32, 10u32, "..x...x...x...x.", "..4...4...4...5.")
+    score.drums(kit, .Rim, 8u32, 10u32, "....x.......x..x", "....4.......4..3")
+    for (bar, low, high) in [(7u32, "1.1.1.1.1.1.1.1.", "1...5...3...5..."), (8u32, "6.6.6.6.6.6.6.6.", "1...3...6...3..."), (9u32, "3.3.3.3.3.3.3.3.", "3...5...7...5..."), (10u32, "7.7.7.7.7.7.7.7.", "2...4...7...4...")] {
+        score.bass(sub.tight(0.8), bar, bar, low, "9.7.8.7.9.7.8.7.", 1, 0.0)
+        score.pluck(glass, bar, bar, high, "7...7...7...7...", 5)
+    }
+    // The clock runs down, and stops dead.
+    score.reese(sub, 11u32, 11u32, "1~~~~~~~~~~~~~~~", "3", 1, 0.0, audio.ReeseTone { cutoff_hz: 340.0, ..dark })
+    score.drums(kit, .ClosedHat, 11u32, 11u32, "....x.x.x.xxxxxx", "....3.3.4.445566")
+    score.reese(sub.room(0.5), 12u32, 12u32, "6~~~~~~~7~~~~~~~", "2", 1, 0.0, dark)
+    score.pluck(glass.room(0.6), 12u32, 12u32, "1.....5.....3...", "5.....4.....3...", 5)
+    // Formats, with everything on.
+    score.drums(kit, .Kick, 13u32, 15u32, "x...x...x...x.x.", "9...8...9...8.6.")
+    score.drums(kit, .Clap, 13u32, 15u32, "....x.......x...", "....6.......6...")
+    score.drums(kit, .ClosedHat, 13u32, 15u32, "..x...x...x..xx.", "..5...5...5..34.")
+    for (bar, low, high) in [(13u32, "1.11..1.1.11..1.", "1.5.3.5.1.5.3.7."), (14u32, "6.66..6.6.66..6.", "1.3.6.3.1.3.6.5."), (15u32, "7.77..7.7.77..7.", "2.4.7.4.2.4.7.4.")] {
+        score.bass(sub.tight(0.8), bar, bar, low, "9.88..9.9.88..9.", 1, 0.0)
+        score.pluck(glass, bar, bar, high, "8.7.7.7.8.7.7.7.", 5)
+    }
+    // A blow for each system, then nothing.
+    for (h, degree) in [(120u64, 1i32), (123u64, 6i32), (126u64, 7i32)] {
+        score.pluck_chord_ns(glass.room(0.5), bloodshot.ms(h * 250), audio.Chord.open_studio(key, degree, 4), 0.75, 0.0)
+        score.boom(audio.BoomSpec { at_ns: bloodshot.ms(h * 250), midi: 38.0, vel: 0.62, decay_ms: 420.0, room: 0.4 })
+    }
+    // The name.
+    score.boom(audio.BoomSpec { at_ns: at(NAME), midi: 26.0, vel: 1.0, decay_ms: 1500.0, room: 0.7 })
+    score.pluck_chord_ns(glass.room(0.8), at(NAME), audio.Chord.open_studio(key, 1, 4), 0.9, 12.0)
+    score.reese(sub.room(0.6), 18u32, 19u32, "1~~~~~~~~~~~~~~~", "2", 1, 0.0, dark)
+    score.pluck(glass.room(0.8), 18u32, 19u32, "....5...3.....1.", "....4...3.....3.", 5)
+    score.pluck_chord_ns(glass.room(0.9), at(76), audio.Chord.open_studio(key, 1, 4), 0.5, 30.0)
+    score.boom(audio.BoomSpec { at_ns: at(LAND), midi: 33.0, vel: 0.9, decay_ms: 800.0, room: 0.6 })
+    score.boom(audio.BoomSpec { at_ns: at(STRIKE), midi: 29.0, vel: 0.95, decay_ms: 520.0, room: 0.6 })
+    score.boom(audio.BoomSpec { at_ns: at(44), midi: 31.0, vel: 0.9, decay_ms: 900.0, room: 0.6 })
+    score.tail_fade(at(78))
+
+    let mix = bloodshot.MixGraph.new(at(END), 48000u32)
+    let music = score.bounce_raw(audio.KitBank.empty())
+    // Out of silence.
+    let rate = music.sample_rate.to_u64()
+    for i in 0..rate / 2 {
+        let g = i.to_f32() / (rate / 2).to_f32()
+        music.samples[i * 2] *= g
+        music.samples[i * 2 + 1] *= g
+    }
+    mix.add_music(music, 0, 0, at(END), -5.0)
+    let fx = audio.sfx.FoleyLevel.Accent
+    mix.foley.add_cinema_impact(bloodshot.secs(at(LAND)).to_f64(), 1.1, -7.0)
+    mix.foley.add_harmonic_tick(bloodshot.secs(at(LAND)).to_f64(), 1174.7, 0.0, -19.0)
+    mix.foley.add_anticipation_riser(bloodshot.secs(at(STRIKE)).to_f64(), 0.9, -17.0)
+    mix.foley.add_cinema_impact(bloodshot.secs(at(STRIKE)).to_f64(), 0.9, -6.0)
+    mix.foley.add_anticipation_riser(bloodshot.secs(at(WALL)).to_f64(), 0.45, -14.0)
+    mix.foley.whoosh(bloodshot.ms(9300), 900.0, 1800.0, 260.0, -0.3, 0.3, fx)
+    // A tick for every tile or so, thicker where they come faster.
+    let last: u64 = 1
+    for i in 0..220u64 {
+        let t = at(WALL) + bloodshot.ms(800) + bloodshot.ms(i * 8)
+        let n = (1.0 + 241.0 * over(t, 18.6, 3.4, .CubicInOut)).to_u64()
+        if n >= last + 7 {
+            last = n
+            mix.foley.ticker_tick(t, 0.8 + 0.8 * n.to_f64() / 242.0, 0.10)
+        }
+    }
+    mix.foley.whoosh(at(26), 700.0, 500.0, 1300.0, 0.7, 0.0, audio.sfx.FoleyLevel.Shimmer)
+    mix.foley.stamp_thunk(at(RELEASE), 0.0, 0.32)
+    mix.foley.whoosh(at(RELEASE) + bloodshot.ms(450), 500.0, 400.0, 1500.0, 0.2, -0.3, audio.sfx.FoleyLevel.Shimmer)
+    mix.foley.mouse_click(at(PRESS), 0.3, 0.5)
+    mix.foley.verify_chime(at(PRESS) + RUN_PICTURES * bloodshot.ms(33), audio.sfx.FoleyLevel.Hero)
+    mix.foley.add_anticipation_riser(bloodshot.secs(at(44)).to_f64(), 0.8, -15.0)
+    mix.foley.add_cinema_impact(bloodshot.secs(at(44)).to_f64(), 1.0, -6.5)
+    for (word, n) in [(0u64, 3u64), (1u64, 4u64), (2u64, 1u64)] {
+        let from = at(FORMATS + word * 4)
+        mix.foley.add_cinema_impact(bloodshot.secs(from).to_f64(), 1.3, -11.0)
+        for i in 1..n { mix.foley.key_press(from + bloodshot.ms(300 + i * 350), -0.35, fx) }
+    }
+    for h in [120u64, 123u64, 126u64] { mix.foley.add_cinema_impact(cue(h), 1.2, -8.0) }
+    mix.foley.add_anticipation_riser(bloodshot.secs(at(NAME)).to_f64(), 0.7, -19.0)
+    mix.foley.add_cinema_impact(bloodshot.secs(at(NAME)).to_f64(), 0.75, -5.0)
+    mix.foley.add_bronze_gong(at(NAME), 0.20)
+    let bounce = mix.bounce_report()
+    bounce.buffer
+}
+
+priv fn build() -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let faces: [(u8, str); 3] = [(SERIF, "serif-semibold.ttf"), (MONO, "plex-mono-medium.ttf"), (HEAVY, "anton.ttf")]
+    let fonts: Vec<bloodshot.FontSpec> = []
+    for (slot, file) in faces {
+        let path = "$INPUTS/fonts/$file"
+        if !bloodshot.register_font_file(path, slot) { fail bloodshot.err(bloodshot.ErrorKind.Host, "can't load $path") }
+        fonts.push(bloodshot.FontSpec { slot, spec: path })
+    }
+    let shaders = bloodshot.gpu.ShaderTable {}
+    let kernels = Kernels {
+        package: shaders.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "package", entry: "pk_box", msl: BOX_MSL })?
+        ring: shaders.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "ring", entry: "pk_ring", msl: RING_MSL })?
+        wall: shaders.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "wall", entry: "pk_wall", msl: WALL_MSL })?
+        pool: shaders.add(bloodshot.gpu.CustomShaderSpec { id: 0u32, name: "pool", entry: "pk_pool", msl: POOL_MSL })?
+    }
+    let signs: Vec<Word> = []
+    for i in 0..SIGNS.len() { 
+        let sign: str = SIGNS[i..i + 1].clone()
+        signs.push(set_word(sign, SERIF, 0.0)?)
+     }
+    let words: Vec<Word> = []
+    for (text, face, track) in TEXTS { words.push(set_word(text, face, track)?) }
+    words[W_SEALED] = supple(words[W_SEALED])
+    let images: Vec<bloodshot.ImageSpec> = [
+        bloodshot.ImageSpec { slot: SLOT_EMPTY, path: "$INPUTS/shots/empty.png" }
+        bloodshot.ImageSpec { slot: SLOT_HOVER, path: "$INPUTS/shots/hovering.png" }
+        bloodshot.ImageSpec { slot: SLOT_LIST, path: "$INPUTS/shots/list.png" }
+        bloodshot.ImageSpec { slot: SLOT_DONE, path: "$INPUTS/shots/finished.png" }
+    ]
+    for i in 0..RUN_PICTURES { images.push(bloodshot.ImageSpec { slot: SLOT_RUN + i.to_u32(), path: "$INPUTS/shots/run-${two(i)}.png" }) }
+
+    let wav = "target/pck_intro.wav"
+    bloodshot.write_wav_i16(wav, soundtrack())?
+
+    let seq = bloodshot.Seq.new()
+    let marks: [(u64, str); 12] = [
+        (0, "Shut"), (SEALED, "Sealed"), (LAND, "Land"), (DROP, "Drop"), (STRIKE, "Strike"), (WALL, "Wall"), (APP, "App"), (PRESS, "Press")
+        (TIME, "Time"), (FORMATS, "Formats"), (SYSTEMS, "Systems"), (TITLE, "Title")
+    ]
+    for (beat, name) in marks {
+        seq.seek(at(beat))
+        let _ = seq.beat(name)
+    }
+    seq.seek(at(END))
+    bloodshot.Scene<Film> {
+        title: "PCK Extractor", duration_ns: at(END), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(8u8), ..bloodshot.CanvasSpec.hd1080p60() }
+        rig: Film { kernels, signs: move signs, words: move words }
+        shaders: move shaders, fonts: move fonts, images: move images, audio: [bloodshot.AudioClip.single(wav)]
+        // Where the app's picture or a number changes at once, too: the shutter keeps to one side of a cut.
+        cuts: [at(SEALED), at(DROP), at(STRIKE), at(WALL), at(APP), at(27), at(RELEASE), at(PRESS), at(TIME), at(44), at(FORMATS), at(FORMATS + 4), at(FORMATS + 8), at(SYSTEMS), at(DARK), at(TITLE), at(NAME)]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(build()?) } catch {
+            e => { std.sys.Stdio.eprintln("PCK Extractor: ${e.detail}"); 1u8 }
+        }
+    }
+}
