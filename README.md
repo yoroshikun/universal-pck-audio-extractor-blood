@@ -3,7 +3,7 @@
 Extracts the audio in Wwise `.pck` packages to FLAC and MP3. There is a desktop app and a command-line
 program, and both do the same work with the same code.
 
-![The desktop app with two packages open](docs/app.png)
+![The desktop app converting two packages](docs/app.png)
 
 **This is an experiment.** It tests how efficient a real program can be in
 [Blood](https://github.com/anomalyco/blood), a young programming language. The program is a rewrite of
@@ -65,8 +65,14 @@ pasted there, only chosen or named when starting it.
 ## The desktop app
 
 Unpack `pck_extractor_gui-VERSION-SYSTEM` and open `PCK Extractor` (`pck_extractor_gui` on Linux and
-Windows). Drop packages or folders on it, leave out what you don't want, and press Convert. Files go to
-`PCK Extractor` in your music folder, in `{flac,mp3,wav}/PACKAGE/`, unless you pick another place.
+Windows).
+
+| 1. Drop packages or folders on it | 2. Leave out what you don't want | 3. Convert |
+| --- | --- | --- |
+| ![The empty window, asking for files](docs/app-drop.png) | ![Two packages, their tracks and the formats to save](docs/app-choose.png) | ![A finished run, with the reason why one track failed](docs/app-done.png) |
+
+Files go to `PCK Extractor` in your music folder, in `{flac,mp3,wav}/PACKAGE/`, unless you pick another
+place. If a track can't be converted, its row says why and the rest go on.
 
 The app isn't signed by a registered developer. macOS refuses it the first time: allow it in System
 Settings, Privacy & Security, Open Anyway. Windows may show a warning: More info, Run anyway.
