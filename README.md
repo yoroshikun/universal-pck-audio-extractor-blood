@@ -156,9 +156,16 @@ with only the system's dialogs replaced.
 
 ## Licences
 
+The code is under the [MIT license](LICENSE), so you can use it nearly any way you like. The exceptions
+are the parts that come from other projects, which keep their own licences:
+
+- `resample.blood` and the downmix in `mp3.blood` are ports of FFmpeg code: LGPL 2.1 or later.
+- The Wwise parts and `codebooks.blood` follow vgmstream (ISC-style licence) and ww2ogg.
+- `tools/lame.patch` changes LAME and has its licence, the LGPL.
+
+The built programs contain LGPL code, so if you pass them on, the LGPL's terms apply to that too.
+
 `tools/vendor.sh` builds LAME (LGPL, with `tools/lame.patch`), libvorbis and libogg (BSD) from pinned
-sources; the program links them statically. `resample.blood` and the downmix in `mp3.blood` are ports of FFmpeg code
-(LGPL 2.1 or later). The Wwise parts and `codebooks.blood` follow vgmstream (ISC-style licence) and
-ww2ogg. The desktop app comes with the fonts Anton and
+sources; the programs link them statically. The desktop app comes with the fonts Anton and
 IBM Plex Mono (SIL Open Font License) and, on Linux, wgpu-native (MIT or Apache 2.0). Its icon is Blood's
 drop. The film's serif font is Noto Serif (SIL Open Font License). The notices are in `licenses/`.

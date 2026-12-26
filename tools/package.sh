@@ -29,7 +29,7 @@ pack() { # NAME: dist/NAME becomes an archive
 name=pck_extractor-$version-$system
 rm -rf "dist/$name"
 mkdir -p "dist/$name/resources/input"
-cp "build/pck_extractor$exe" README.md "dist/$name/"
+cp "build/pck_extractor$exe" README.md LICENSE "dist/$name/"
 cp -R licenses "dist/$name/"
 cp resources/config.json "dist/$name/resources/"
 (cd dist && pack "$name")
@@ -37,7 +37,7 @@ cp resources/config.json "dist/$name/resources/"
 name=pck_extractor_gui-$version-$system
 rm -rf "dist/$name"
 mkdir -p "dist/$name"
-cp README.md "dist/$name/"
+cp README.md LICENSE "dist/$name/"
 cp -R licenses "dist/$name/"
 case $system in
     macos-*)

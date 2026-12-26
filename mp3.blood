@@ -81,6 +81,7 @@ pub fn Mp3Stream.header(mut m: Mp3Stream) -> Vec<u8> needs { Lame } {
     m.buf.view_of()[0..n].to_vec()
 }
 
+// From here to the end of the downmix: ported from FFmpeg's `rematrix.c`, LGPL-2.1-or-later.
 /// FFmpeg's stereo downmix for WAV files that don't name their speakers: each channel's share of the
 /// left and the right side, before scaling so that no side adds up to more than 1.
 priv fn mix_shares(channels: u64) -> Vec<(f64, f64)> {
