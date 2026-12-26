@@ -17,7 +17,8 @@ case $(uname -s) in
             [ -f "$zip" ] || curl -fsSL --max-time 300 -o "$zip" \
                 "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/$sdk.3233/microsoft.windows.sdk.cpp.$sdk.3233.nupkg"
             echo "e4efe1768ea61f4f999dbef61b09895320629f975f9ceed8290a9633e0c31623  $zip" | sha256sum -c - >/dev/null || { echo "$zip: wrong checksum" >&2; exit 1; }
-            unzip -q "$zip" "c/Include/$sdk.0/ucrt/*" "c/Include/$sdk.0/shared/*" "c/Include/$sdk.0/um/*" "c/Include/$sdk.0/winrt/*" -d vendor/sdk
+            d=c/Include/$sdk.0
+            /c/Windows/System32/tar.exe -xf "$zip" -C vendor/sdk "$d/ucrt" "$d/shared" "$d/um" "$d/winrt"
         fi
         # Visual C++'s own headers are where clang finds them.
         INCLUDE=$(clang -v -E -x c - </dev/null 2>&1 | tr -d '\r' | sed -n 's/^ \([A-Z]:.*MSVC.*\)$/\1/p' | tr '\n' ';')
