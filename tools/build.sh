@@ -13,9 +13,6 @@ if [ "$what" != gui ]; then
     blood build pck_extractor.main -o "build/pck_extractor$exe" --opt 3 --lto full
 fi
 if [ "$what" != cli ]; then
-    if [ "$(uname -s)" = Linux ]; then
-        [ -f /usr/local/lib/libwgpu_native.so ] || { echo "the desktop app needs wgpu-native: run sudo tools/install_wgpu.sh, or build only the other with tools/build.sh cli" >&2; exit 1; }
-        export BLOOD_CC="$PWD/tools/gui_cc.sh"
-    fi
+    . tools/gui_env.sh
     blood build pck_extractor_gui.main -o "build/pck_extractor_gui$exe" --opt 3 --lto full
 fi

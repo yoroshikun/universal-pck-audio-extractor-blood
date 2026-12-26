@@ -3,7 +3,7 @@
 #   tools/test.sh
 set -eu
 cd "$(dirname "$0")/.."
-[ "$(uname -s)" != Linux ] || export BLOOD_CC="$PWD/tools/gui_cc.sh"
+. tools/gui_env.sh
 blood test
 # Uses the desktop app from start to finish, out of sight, or on screen with DRIVE=--window.
 mkdir -p build

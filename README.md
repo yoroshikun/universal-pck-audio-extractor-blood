@@ -104,7 +104,8 @@ runs `vgmstream-cli`, if that is on `PATH`.
     tools/package.sh               # both, packed for a release in dist/
 
 On Linux the desktop app needs clang 19 or later, wgpu-native (`sudo tools/install_wgpu.sh`) and the
-development packages listed in `.github/workflows/build.yml`.
+development packages listed in `.github/workflows/build.yml`. On Windows it needs Windows SDK 22621 or
+older, beside any newer one (`winget install Microsoft.WindowsSDK.10.0.22621`).
 
 Every push builds, tests and packs both on every system. For a release, set the version in both
 `package.blood` files and push the tag `vVERSION`: that also makes a draft release with all the
